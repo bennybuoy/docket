@@ -1,0 +1,277 @@
+"""Click CLI — root group and subcommands."""
+
+from __future__ import annotations
+
+import json
+import sys
+from typing import Any
+
+import click
+
+from docket import __version__
+from docket.config import ConfigError, get_task_config, load_config
+from docket.logging import setup_logging
+from docket.registry import Registry, RegistryError
+from docket.state import StateError, StateStore
+from docket.task import BaseTask, TaskResult
+
+
+def _build_result_output(result: TaskResult, json_mode: bool) -> str:
+    """Format a TaskResult for terminal output or JSON consumption."""
+    if json_mode:
+        payload: dict[str, Any] = {
+            "ok": result.ok,
+            "summary": result.summary,
+            "details": result.details,
+            "dry_run": result.dry_run,
+            "exit_code": result.exit_code,
+        }
+        return json.dumps(payload, indent=2, default=str)
+    prefix = "[DRY RUN] " if result.dry_run else ""
+    status = "OK" if result.ok else "FAILED"
+    return f"{prefix}{status}: {result.summary}"
+
+
+@click.group()
+@click.version_option(version=__version__, prog_name="docket")
+@click.option("-v", "--verbose", count=True, help="Increase verbosity (-v INFO, -vv DEBUG).")
+@click.option("--json", "json_mode", is_flag=True, help="Output structured JSON for agent consumption.")
+@click.pass_context
+def cli(ctx: click.Context, verbose: int, json_mode: bool) -> None:
+    """Docket — Deterministic task runner for AI agents."""
+    ctx.ensure_object(dict)
+    ctx.obj["json_mode"] = json_mode
+    setup_logging(json_mode=json_mode, verbosity=verbose)
+
+
+@cli.command("list")
+@click.pass_context
+def list_tasks(ctx: click.Context) -> None:
+    """List all available tasks and their last run status."""
+    config = load_config()
+    json_mode = ctx.obj["json_mode"]
+    registry = Registry(tasks_dir=config.get("tasks_dir"))
+    state = StateStore(config["state_dir"])
+
+    try:
+        tasks = registry.discover()
+    except RegistryError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if json_mode:
+        entries = []
+        for name, cls in sorted(tasks.items()):
+            rec = state.get(name)
+            entries.append({
+                "name": name,
+                "description": cls.description,
+                "last_run": rec,
+            })
+        click.echo(json.dumps(entries, indent=2, default=str))
+    else:
+        if not tasks:
+            click.echo("No tasks available.")
+            return
+        for name, cls in sorted(tasks.items()):
+            rec = state.get(name)
+            status_line = ""
+            if rec:
+                status_line = f"  (last: exit={rec['exit_code']} at {rec['last_run']})"
+            click.echo(f"  {name:30s} {cls.description}{status_line}")
+
+    state.close()
+
+
+@cli.command()
+@click.argument("task_name")
+@click.option("--dry-run", is_flag=True, help="Preview what the task would do without side effects.")
+@click.option("--force", is_flag=True, help="Skip 'already ran today' guard.")
+@click.pass_context
+def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
+    """Execute a task."""
+    config = load_config()
+    json_mode = ctx.obj["json_mode"]
+    registry = Registry(tasks_dir=config.get("tasks_dir"))
+    state = StateStore(config["state_dir"])
+
+    try:
+        task_cls = registry.get(task_name)
+    except RegistryError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    task = task_cls()
+    task_config = get_task_config(config, task_name)
+
+    # Guard: skip if task already ran successfully today unless --force.
+    if not dry_run and not force:
+        prev = state.get(task_name)
+        if prev and prev["exit_code"] == 0 and not prev["dry_run"]:
+            from datetime import datetime, timezone
+
+            last = datetime.fromisoformat(prev["last_run"])
+            now = datetime.now(timezone.utc)
+            if last.date() == now.date():
+                if not json_mode:
+                    click.echo(f"Task '{task_name}' already ran successfully today. Use --force to override.")
+                else:
+                    click.echo(json.dumps({"skipped": True, "reason": "already_ran_today", "task": task_name}))
+                state.close()
+                ctx.exit(0)
+
+    try:
+        if dry_run:
+            result = task.dry_run(task_config)
+        else:
+            result = task.run(task_config)
+    except Exception as exc:
+        result = TaskResult(ok=False, summary=f"Task raised unexpected error: {exc}")
+
+    # Record state.
+    state.record(
+        task_name=task_name,
+        exit_code=result.exit_code,
+        summary=result.summary,
+        details=result.details,
+        dry_run=result.dry_run,
+    )
+    state.close()
+
+    # Output.
+    output = _build_result_output(result, json_mode)
+    if json_mode:
+        click.echo(output, err=True)
+    else:
+        click.echo(output)
+
+    ctx.exit(result.exit_code)
+
+
+@cli.command()
+@click.argument("task_name", required=False)
+@click.pass_context
+def status(ctx: click.Context, task_name: str | None) -> None:
+    """Show last run status for all tasks or a specific task."""
+    config = load_config()
+    json_mode = ctx.obj["json_mode"]
+    state = StateStore(config["state_dir"])
+
+    if task_name:
+        rec = state.get(task_name)
+        if rec is None:
+            if json_mode:
+                click.echo(json.dumps({"task": task_name, "status": "never_run"}))
+            else:
+                click.echo(f"Task '{task_name}' has never been run.")
+        else:
+            if json_mode:
+                click.echo(json.dumps(rec, indent=2, default=str))
+            else:
+                status = "OK" if rec["exit_code"] == 0 else f"FAILED (exit {rec['exit_code']})"
+                dr = " [DRY RUN]" if rec["dry_run"] else ""
+                click.echo(f"  {rec['task_name']}: {status}{dr} at {rec['last_run']}")
+                if rec["summary"]:
+                    click.echo(f"    {rec['summary']}")
+    else:
+        records = state.list_all()
+        if not records:
+            click.echo("No tasks have been run yet." if not json_mode else "[]")
+        elif json_mode:
+            click.echo(json.dumps(records, indent=2, default=str))
+        else:
+            for rec in records:
+                status = "OK" if rec["exit_code"] == 0 else f"FAIL({rec['exit_code']})"
+                dr = " [DRY]" if rec["dry_run"] else ""
+                click.echo(f"  {rec['task_name']:30s} {status}{dr}  {rec['last_run']}")
+
+    state.close()
+
+
+@cli.command()
+@click.argument("task_name")
+@click.pass_context
+def describe(ctx: click.Context, task_name: str) -> None:
+    """Show a task's description and configuration."""
+    config = load_config()
+    json_mode = ctx.obj["json_mode"]
+    registry = Registry(tasks_dir=config.get("tasks_dir"))
+
+    try:
+        task_cls = registry.get(task_name)
+    except RegistryError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    task_config = get_task_config(config, task_name)
+
+    if json_mode:
+        click.echo(json.dumps({
+            "name": task_cls.name,
+            "description": task_cls.description,
+            "config": task_config,
+        }, indent=2, default=str))
+    else:
+        click.echo(f"Task: {task_cls.name}")
+        click.echo(f"Description: {task_cls.description}")
+        if task_config:
+            click.echo(f"Config: {json.dumps(task_config, indent=2, default=str)}")
+        else:
+            click.echo("Config: (default)")
+
+
+@cli.command()
+@click.pass_context
+def doctor(ctx: click.Context) -> None:
+    """Health check for the Docket installation itself."""
+    import os
+
+    config = load_config()
+    json_mode = ctx.obj["json_mode"]
+    checks: list[dict[str, Any]] = []
+    all_ok = True
+
+    # Check config directory.
+    config_dir = os.path.expanduser("~/.docket")
+    config_file = os.path.join(config_dir, "config.yaml")
+    if os.path.isfile(config_file):
+        checks.append({"check": "config_file", "status": "ok", "path": config_file})
+    else:
+        checks.append({"check": "config_file", "status": "missing", "path": config_file})
+        all_ok = False
+
+    # Check state database.
+    try:
+        state = StateStore(config["state_dir"])
+        state._connect()
+        checks.append({"check": "state_db", "status": "ok", "path": config["state_dir"]})
+        state.close()
+    except StateError as exc:
+        checks.append({"check": "state_db", "status": "error", "error": str(exc)})
+        all_ok = False
+
+    # Check tasks discovery.
+    try:
+        registry = Registry(tasks_dir=config.get("tasks_dir"))
+        tasks = registry.discover()
+        checks.append({"check": "task_discovery", "status": "ok", "tasks_found": len(tasks)})
+    except RegistryError as exc:
+        checks.append({"check": "task_discovery", "status": "error", "error": str(exc)})
+        all_ok = False
+
+    # Check tasks dir.
+    tasks_dir = config.get("tasks_dir", "")
+    if tasks_dir and os.path.isdir(tasks_dir):
+        checks.append({"check": "tasks_dir", "status": "ok", "path": tasks_dir})
+    elif tasks_dir:
+        checks.append({"check": "tasks_dir", "status": "missing", "path": tasks_dir})
+
+    if json_mode:
+        click.echo(json.dumps({"ok": all_ok, "checks": checks}, indent=2))
+    else:
+        for c in checks:
+            icon = "✓" if c["status"] == "ok" else "✗"
+            click.echo(f"  {icon} {c['check']}: {c['status']}")
+        if all_ok:
+            click.echo("\nAll checks passed.")
+        else:
+            click.echo("\nSome checks failed. Run with --json for details.")
+
+    ctx.exit(0 if all_ok else 1)
