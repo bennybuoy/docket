@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import click
+import yaml
 
 from docket import __version__
-from docket.config import ConfigError, get_task_config, load_config
+from docket.config import ConfigError, DEFAULT_CONFIG_PATH, get_task_config, load_config
+from docket.hooks import Hooks
 from docket.lockfile import LockFile
 from docket.logging import setup_logging
 from docket.registry import Registry, RegistryError
@@ -19,7 +23,7 @@ from docket.state import StateError, StateStore
 from docket.systemd import cron_to_systemd, generate_service_unit, generate_timer_unit, get_scheduled_tasks, install_units
 from docket.task import BaseTask, TaskResult
 
-def _build_result_output(result: TaskResult, json_mode: bool, retry_count: int = 0) -> str:
+def _build_result_output(result: TaskResult, json_mode: bool, retry_count: int = 0, hook_results: list[tuple[str, int, str, str]] | None = None) -> str:
     """Format a TaskResult for terminal output or JSON consumption."""
     if json_mode:
         payload: dict[str, Any] = {
@@ -31,6 +35,11 @@ def _build_result_output(result: TaskResult, json_mode: bool, retry_count: int =
         }
         if retry_count > 0:
             payload["retry_count"] = retry_count
+        if hook_results:
+            payload["hooks"] = [
+                {"command": cmd, "exit_code": ec, "stdout": out, "stderr": err}
+                for cmd, ec, out, err in hook_results
+            ]
         return json.dumps(payload, indent=2, default=str)
     prefix = "[DRY RUN] " if result.dry_run else ""
     status = "OK" if result.ok else "FAILED"
@@ -192,6 +201,11 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
     except Exception as exc:
         result = TaskResult(ok=False, summary=f"Task raised unexpected error: {exc}")
 
+    # --- Run notification hooks ---
+    hooks = Hooks(task_config)
+    hook_type = "on_success" if result.ok else "on_failure"
+    hook_results = hooks.run_hooks(hook_type, result)
+
     # Record state.
     state.record(
         task_name=task_name,
@@ -207,7 +221,7 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
         lock.release()
 
     # Output.
-    output = _build_result_output(result, json_mode, retry_count=retry_count)
+    output = _build_result_output(result, json_mode, retry_count=retry_count, hook_results=hook_results if hook_results else None)
     if json_mode:
         click.echo(output, err=True)
     else:
@@ -365,10 +379,53 @@ def cron_to_systemd_for_display(schedule: str) -> str:
 
 @cli.command()
 @click.pass_context
+def configure(ctx: click.Context) -> None:
+    """Open the Docket configuration file in your editor.
+
+    If the config file does not exist, it is created with sensible defaults
+    before opening.  After editing, the YAML is validated — if it cannot
+    be parsed, you are prompted to re-edit or abort.
+    """
+    config_path = DEFAULT_CONFIG_PATH
+
+    if not config_path.exists():
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        defaults = {
+            "state_dir": str(DEFAULT_CONFIG_PATH.parent / "state.db"),
+            "tasks_dir": str(DEFAULT_CONFIG_PATH.parent / "tasks"),
+            "tasks": {},
+        }
+        config_path.write_text(yaml.dump(defaults, default_flow_style=False, sort_keys=False))
+        click.echo(f"Created default config at {config_path}")
+
+    editor = os.environ.get("EDITOR", "vi")
+
+    while True:
+        try:
+            subprocess.run([editor, str(config_path)], check=False)
+        except FileNotFoundError:
+            raise click.ClickException(
+                f"Editor '{editor}' not found. Set $EDITOR or install vi."
+            )
+        except OSError as exc:
+            raise click.ClickException(f"Failed to launch editor: {exc}")
+
+        # Validate the edited YAML.
+        try:
+            with open(config_path) as f:
+                yaml.safe_load(f)
+            click.echo("Configuration validated successfully.")
+            break
+        except yaml.YAMLError as exc:
+            click.echo(f"Invalid YAML: {exc}", err=True)
+            if not click.confirm("Re-edit to fix?", default=True):
+                raise click.ClickException("Aborted; config file may be invalid.") from None
+
+
+@cli.command()
+@click.pass_context
 def doctor(ctx: click.Context) -> None:
     """Health check for the Docket installation itself."""
-    import os
-
     config = load_config()
     json_mode = ctx.obj["json_mode"]
     checks: list[dict[str, Any]] = []
