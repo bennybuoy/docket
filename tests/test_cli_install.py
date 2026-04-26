@@ -121,7 +121,7 @@ class TestInstallWrite:
         original = cfg_mod.DEFAULT_CONFIG_PATH
         cfg_mod.DEFAULT_CONFIG_PATH = docket_home_with_schedules / "config.yaml"
         try:
-            result = runner.invoke(cli, ["install", "--user", str(systemd_dir)])
+            result = runner.invoke(cli, ["install", "--output-dir", str(systemd_dir)])
             assert result.exit_code == 0
             # Check that unit files were created.
             assert (systemd_dir / "docket-backup.service").exists()
@@ -138,7 +138,7 @@ class TestInstallWrite:
         original = cfg_mod.DEFAULT_CONFIG_PATH
         cfg_mod.DEFAULT_CONFIG_PATH = docket_home_with_schedules / "config.yaml"
         try:
-            result = runner.invoke(cli, ["install", "backup", "--user", str(systemd_dir)])
+            result = runner.invoke(cli, ["install", "backup", "--output-dir", str(systemd_dir)])
             assert result.exit_code == 0
             assert (systemd_dir / "docket-backup.service").exists()
             assert (systemd_dir / "docket-backup.timer").exists()
@@ -154,7 +154,7 @@ class TestInstallWrite:
         original = cfg_mod.DEFAULT_CONFIG_PATH
         cfg_mod.DEFAULT_CONFIG_PATH = docket_home_with_schedules / "config.yaml"
         try:
-            result = runner.invoke(cli, ["--json", "install", "--user", str(systemd_dir)])
+            result = runner.invoke(cli, ["--json", "install", "--output-dir", str(systemd_dir)])
             assert result.exit_code == 0
             data = json.loads(result.output)
             assert "installed" in data
@@ -168,7 +168,7 @@ class TestInstallWrite:
         original = cfg_mod.DEFAULT_CONFIG_PATH
         cfg_mod.DEFAULT_CONFIG_PATH = docket_home_with_schedules / "config.yaml"
         try:
-            result = runner.invoke(cli, ["install", "--user", str(systemd_dir)])
+            result = runner.invoke(cli, ["install", "--output-dir", str(systemd_dir)])
             assert "daemon-reload" in result.output
         finally:
             cfg_mod.DEFAULT_CONFIG_PATH = original
@@ -180,7 +180,7 @@ class TestInstallWrite:
         original = cfg_mod.DEFAULT_CONFIG_PATH
         cfg_mod.DEFAULT_CONFIG_PATH = docket_home_no_schedules / "config.yaml"
         try:
-            result = runner.invoke(cli, ["install", "--user", str(systemd_dir)])
+            result = runner.invoke(cli, ["install", "--output-dir", str(systemd_dir)])
             assert result.exit_code == 0
             # No unit files should be created
             assert not list(systemd_dir.glob("docket-*.service"))

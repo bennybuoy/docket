@@ -32,9 +32,8 @@ def _build_result_output(result: TaskResult, json_mode: bool, retry_count: int =
             "details": result.details,
             "dry_run": result.dry_run,
             "exit_code": result.exit_code,
+            "retry_count": retry_count,
         }
-        if retry_count > 0:
-            payload["retry_count"] = retry_count
         if hook_results:
             payload["hooks"] = [
                 {"command": cmd, "exit_code": ec, "stdout": out, "stderr": err}
@@ -164,6 +163,8 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
     max_retries = int(task_config.get("retry", 0))
     backoff_base = float(task_config.get("backoff_base", 2.0))
     retry_count = 0
+    result: TaskResult = TaskResult(ok=False, summary="unreachable")
+    hook_results: list[tuple[str, int, str, str]] | None = None
 
     try:
         if dry_run:
@@ -201,24 +202,28 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
     except Exception as exc:
         result = TaskResult(ok=False, summary=f"Task raised unexpected error: {exc}")
 
-    # --- Run notification hooks ---
-    hooks = Hooks(task_config)
-    hook_type = "on_success" if result.ok else "on_failure"
-    hook_results = hooks.run_hooks(hook_type, result)
+    # --- Run notification hooks (non-blocking) ---
+    try:
+        hooks = Hooks(task_config)
+        hook_type = "on_success" if result.ok else "on_failure"
+        hook_results = hooks.run_hooks(hook_type, result)
+    except Exception:
+        hook_results = None  # Hooks must not block task completion
 
     # Record state.
-    state.record(
-        task_name=task_name,
-        exit_code=result.exit_code,
-        summary=result.summary,
-        details=result.details,
-        dry_run=result.dry_run,
-    )
-    state.close()
-
-    # Release lock.
-    if lock is not None:
-        lock.release()
+    try:
+        state.record(
+            task_name=task_name,
+            exit_code=result.exit_code,
+            summary=result.summary,
+            details=result.details,
+            dry_run=result.dry_run,
+        )
+        state.close()
+    finally:
+        # Always release lock — even if hooks or state recording fail.
+        if lock is not None:
+            lock.release()
 
     # Output.
     output = _build_result_output(result, json_mode, retry_count=retry_count, hook_results=hook_results if hook_results else None)
@@ -304,9 +309,9 @@ def describe(ctx: click.Context, task_name: str) -> None:
 @cli.command()
 @click.argument("task_name", required=False)
 @click.option("--list", "list_only", is_flag=True, help="Show what would be generated without writing files.")
-@click.option("--user", "user_dir", default=None, help="Output directory for user units (default: ~/.config/systemd/user/).")
+@click.option("--output-dir", default=None, help="Write units to this directory instead of ~/.config/systemd/user/.")
 @click.pass_context
-def install(ctx: click.Context, task_name: str | None, list_only: bool, user_dir: str | None) -> None:
+def install(ctx: click.Context, task_name: str | None, list_only: bool, output_dir: str | None) -> None:
     """Generate systemd timer + service units for scheduled tasks."""
     config = load_config()
     json_mode = ctx.obj["json_mode"]
@@ -347,18 +352,18 @@ def install(ctx: click.Context, task_name: str | None, list_only: bool, user_dir
             for name, info in sorted(entries.items()):
                 click.echo(f"  {name}:")
                 click.echo(f"    schedule: {info['schedule']}")
-                click.echo(f"    timer unit OnCalendar: {generate_timer_unit(name, cfg)['OnCalendar='] if False else cron_to_systemd_for_display(info['schedule'])}")
+                click.echo(f"    timer unit OnCalendar: {cron_to_systemd(info['schedule'])}")
         return
 
     # Determine output directory.
-    if user_dir:
-        output_dir = Path(user_dir)
+    if output_dir:
+        unit_output_dir = Path(output_dir)
     else:
-        output_dir = Path.home() / ".config" / "systemd" / "user"
+        unit_output_dir = Path.home() / ".config" / "systemd" / "user"
 
     installed_paths: list[str] = []
     for name, cfg in sorted(scheduled.items()):
-        paths = install_units(name, cfg, output_dir=output_dir)
+        paths = install_units(name, cfg, output_dir=unit_output_dir)
         installed_paths.extend(str(p) for p in paths)
 
     if json_mode:
@@ -370,11 +375,6 @@ def install(ctx: click.Context, task_name: str | None, list_only: bool, user_dir
         for p in installed_paths:
             click.echo(f"  Written: {p}")
         click.echo(f"\nRun 'systemctl --user daemon-reload' to activate")
-
-
-def cron_to_systemd_for_display(schedule: str) -> str:
-    """Helper to display the OnCalendar value."""
-    return cron_to_systemd(schedule)
 
 
 @cli.command()
