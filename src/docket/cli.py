@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 import click
@@ -13,6 +14,7 @@ from docket.config import ConfigError, get_task_config, load_config
 from docket.logging import setup_logging
 from docket.registry import Registry, RegistryError
 from docket.state import StateError, StateStore
+from docket.systemd import cron_to_systemd, generate_service_unit, generate_timer_unit, get_scheduled_tasks, install_units
 from docket.task import BaseTask, TaskResult
 
 
@@ -215,6 +217,82 @@ def describe(ctx: click.Context, task_name: str) -> None:
             click.echo(f"Config: {json.dumps(task_config, indent=2, default=str)}")
         else:
             click.echo("Config: (default)")
+
+
+@cli.command()
+@click.argument("task_name", required=False)
+@click.option("--list", "list_only", is_flag=True, help="Show what would be generated without writing files.")
+@click.option("--user", "user_dir", default=None, help="Output directory for user units (default: ~/.config/systemd/user/).")
+@click.pass_context
+def install(ctx: click.Context, task_name: str | None, list_only: bool, user_dir: str | None) -> None:
+    """Generate systemd timer + service units for scheduled tasks."""
+    config = load_config()
+    json_mode = ctx.obj["json_mode"]
+    scheduled = get_scheduled_tasks(config)
+
+    if not scheduled:
+        if json_mode:
+            click.echo(json.dumps({"installed": [], "message": "No scheduled tasks found"}))
+        else:
+            click.echo("No scheduled tasks found.")
+        return
+
+    # Filter to a specific task if requested.
+    if task_name:
+        if task_name not in config.get("tasks", {}):
+            raise click.ClickException(f"Unknown task: {task_name}")
+        if task_name not in scheduled:
+            if json_mode:
+                click.echo(json.dumps({"installed": [], "message": f"Task '{task_name}' has no schedule"}))
+            else:
+                click.echo(f"Task '{task_name}' has no schedule key.")
+            return
+        scheduled = {task_name: scheduled[task_name]}
+
+    if list_only:
+        # Dry-run: show what would be generated.
+        entries = {}
+        for name, cfg in sorted(scheduled.items()):
+            entries[name] = {
+                "schedule": cfg.get("schedule", ""),
+                "service": generate_service_unit(name, cfg),
+                "timer": generate_timer_unit(name, cfg),
+            }
+        if json_mode:
+            click.echo(json.dumps(entries, indent=2, default=str))
+        else:
+            click.echo("Scheduled tasks:")
+            for name, info in sorted(entries.items()):
+                click.echo(f"  {name}:")
+                click.echo(f"    schedule: {info['schedule']}")
+                click.echo(f"    timer unit OnCalendar: {generate_timer_unit(name, cfg)['OnCalendar='] if False else cron_to_systemd_for_display(info['schedule'])}")
+        return
+
+    # Determine output directory.
+    if user_dir:
+        output_dir = Path(user_dir)
+    else:
+        output_dir = Path.home() / ".config" / "systemd" / "user"
+
+    installed_paths: list[str] = []
+    for name, cfg in sorted(scheduled.items()):
+        paths = install_units(name, cfg, output_dir=output_dir)
+        installed_paths.extend(str(p) for p in paths)
+
+    if json_mode:
+        click.echo(json.dumps({
+            "installed": installed_paths,
+            "count": len(installed_paths),
+        }, indent=2))
+    else:
+        for p in installed_paths:
+            click.echo(f"  Written: {p}")
+        click.echo(f"\nRun 'systemctl --user daemon-reload' to activate")
+
+
+def cron_to_systemd_for_display(schedule: str) -> str:
+    """Helper to display the OnCalendar value."""
+    return cron_to_systemd(schedule)
 
 
 @cli.command()
