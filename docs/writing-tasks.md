@@ -1,6 +1,6 @@
 # Writing Tasks
 
-Every Docket task is a Python class that extends `BaseTask` and implements two methods.
+Every Docket task is a Python class that extends `BaseTask` and implements two methods: `run()` and `dry_run()`.
 
 ## The contract
 
@@ -8,8 +8,8 @@ Every Docket task is a Python class that extends `BaseTask` and implements two m
 from docket.task import BaseTask, TaskResult
 
 class MyTask(BaseTask):
-    name = "my-task"           # Unique slug used in CLI commands
-    description = "What it does"  # Shown in `docket list`
+    name = "my-task"                   # Unique slug used in CLI commands
+    description = "What it does"       # Shown in `docket list`
 
     def run(self, config: dict) -> TaskResult:
         # Execute the task for real.
@@ -20,34 +20,52 @@ class MyTask(BaseTask):
         return TaskResult(ok=True, summary="Would do the thing", dry_run=True)
 ```
 
-## TaskResult fields
+### TaskResult fields
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `ok` | `bool` | Whether the task succeeded |
 | `summary` | `str` | Human-readable one-line summary |
-| `details` | `dict` | Optional machine-readable details (JSON output) |
-| `dry_run` | `bool` | True if from `dry_run()` |
+| `details` | `dict` | Optional machine-readable details (included in `--json` output) |
+| `dry_run` | `bool` | `True` when this result comes from `dry_run()` |
 
-## Exit codes
+The `exit_code` property is derived automatically:
 
-- `0` = success
-- `1` = failure
-- `2` = dry-run no-op
-- Task can return custom codes via `exit_code` property override.
+- `ok=True, dry_run=False` → exit code `0`
+- `ok=False` → exit code `1`
+- `ok=True, dry_run=True` → exit code `2`
 
-## Config
+## Task config
 
-Task-specific config comes from `~/.docket/config.yaml` under `tasks.<name>`:
+The `config` dict passed to `run()` and `dry_run()` is the entire `tasks.<name>` mapping from `~/.docket/config.yaml`. Task-specific keys sit alongside Docket's own keys.
+
+### Per-task config options
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `schedule` | string | — | Cron expression for systemd timer generation (used by `docket install`) |
+| `retry` | int | `0` | Max retry attempts when the task returns `ok=False` |
+| `backoff_base` | float | `2.0` | Base for exponential backoff: wait = `backoff_base ** attempt` seconds |
+| `on_success` | string or list | — | Shell command(s) to run after a successful task run |
+| `on_failure` | string or list | — | Shell command(s) to run after a failed task run |
+| `docket_bin` | string | `docket` | Path to the docket binary (used in generated systemd service units) |
+
+All other keys are passed through to the task unchanged. For example, the built-in `backup` task reads `source`, `remote`, and `tool` from its config dict, while `health-check` reads `checks`, `disk_threshold_pct`, etc.
 
 ```yaml
 tasks:
   my-task:
-    source: /data/stuff
-    retries: 3
-```
+    # Docket-level options
+    schedule: "0 * * * *"
+    retry: 3
+    backoff_base: 2.0
+    on_success: "echo 'my-task succeeded'"
+    on_failure: "echo 'my-task failed'"
 
-The `config` dict passed to `run()` / `dry_run()` is exactly the `tasks.my-task` mapping.
+    # Task-specific options (passed to run() as-is)
+    source: /data/stuff
+    destination: s3://bucket/stuff
+```
 
 ## Registration
 
@@ -60,9 +78,117 @@ In your `pyproject.toml`:
 my-task = "my_package.tasks:MyTask"
 ```
 
+Entry points take priority over drop-in files if both register the same task name.
+
 ### Option B: Drop-in file
 
-Place a `.py` file in `~/.docket/tasks/`. Any concrete `BaseTask` subclass in the file is automatically discovered.
+Place a `.py` file in `~/.docket/tasks/`. Any concrete `BaseTask` subclass in the file is automatically discovered. No registration needed — just drop the file in and run `docket list` to see it.
+
+## Lock files
+
+When a task runs, Docket acquires a lock file at `~/.docket/locks/<task_name>.lock` to prevent concurrent execution. Locks use `fcntl` for non-blocking acquisition and store the owning PID and timestamp for debugging.
+
+- **Automatic**: Locks are acquired before the task runs and released when it finishes (including on exceptions).
+- **Stale detection**: If the PID in the lock file belongs to a process that is no longer running, the stale lock is cleaned up automatically.
+- **Bypass with `--force`**: The `docket run <task> --force` flag skips lock acquisition entirely.
+- **JSON output**: When a lock is held, `docket run` exits with code 1 and emits `{"error": "Task '<name>' is already running (PID <pid>)"}`.
+
+## Notification hooks
+
+Hooks are shell commands that run after a task completes. They are configured per-task in the YAML config under `on_success` and `on_failure`.
+
+```yaml
+tasks:
+  backup:
+    source: /data
+    remote: remote:backup
+    on_success: "notify-send 'Backup completed'"
+    on_failure:
+      - "notify-send 'Backup failed'"
+      - "curl -X POST https://hooks.slack.com/services/xxx -d '{\"text\": \"Backup failed\"}'"
+```
+
+Each hook value can be a single command string or a list of command strings. Hooks run sequentially and are **non-blocking** — a hook failure does not affect the task result or exit code.
+
+Environment variable expansion is supported in hook commands (e.g., `$HOME`, `$TASK_NAME`):
+
+```yaml
+on_failure: "curl -X POST https://example.com/webhook -d '{\"task\": \"$TASK_NAME\"}'"
+```
+
+Hook results (command, exit code, stdout, stderr) are included in `--json` output under the `hooks` key.
+
+> **Security note**: Hook commands use `shell=True` and support environment variable expansion. Only use config files from trusted sources, as hooks allow arbitrary shell execution.
+
+## Retry configuration
+
+When a task returns `ok=False`, Docket can automatically retry it with exponential backoff:
+
+```yaml
+tasks:
+  api-sync:
+    retry: 3                    # Up to 3 retry attempts after initial failure
+    backoff_base: 2.0           # Wait 2^0=1s, 2^1=2s, 2^2=4s between retries
+```
+
+- `retry`: Number of additional attempts after the initial failure. Default is `0` (no retries).
+- `backoff_base`: Multiplier for exponential backoff. Wait time = `backoff_base ** attempt`. Default is `2.0`. Maximum wait between retries is capped at 60 seconds.
+
+The retry count is included in `--json` output as `retry_count`. In human-readable output, a suffix like `(after 3 retries)` is appended.
+
+Retries only apply to `docket run` (not `--dry-run`). The `--force` flag does not affect retry behavior.
+
+## systemd integration
+
+Tasks with a `schedule` key can be turned into systemd timers:
+
+```yaml
+tasks:
+  backup:
+    source: /data
+    remote: remote:backup
+    schedule: "0 2 * * *"       # Daily at 2:00 AM (cron syntax)
+```
+
+### Generate and install units
+
+```bash
+# Preview what would be generated
+docket install --list
+
+# Install for current user
+docket install
+
+# Install for a specific task only
+docket install backup
+
+# Write units to a custom directory
+docket install --output-dir /tmp/units
+
+# Reload systemd after installing
+systemctl --user daemon-reload
+systemctl --user enable --now docket-backup.timer
+```
+
+### Generated files
+
+For a task named `backup` with `schedule: "0 2 * * *"`, Docket generates:
+
+- `~/.config/systemd/user/docket-backup.service` — oneshot service that runs `docket run backup`
+- `~/.config/systemd/user/docket-backup.timer` — timer with `OnCalendar=*-*-* 02:00:00` and `Persistent=true`
+
+The cron-to-systemd conversion handles common patterns: daily, hourly, every-N-minutes, weekly, and monthly schedules. Unrecognized cron expressions are passed through as-is.
+
+### Custom binary path
+
+If `docket` is not on the `PATH` that systemd uses, set `docket_bin` in the task config:
+
+```yaml
+tasks:
+  backup:
+    schedule: "0 2 * * *"
+    docket_bin: /usr/local/bin/docket
+```
 
 ## Best practices
 
@@ -70,4 +196,6 @@ Place a `.py` file in `~/.docket/tasks/`. Any concrete `BaseTask` subclass in th
 2. **Return structured `details`** — agents consume JSON; include counts, paths, durations.
 3. **Don't swallow exceptions** — let unexpected errors propagate; the CLI catches them.
 4. **Keep tasks idempotent** — re-running a successful task should be safe.
-5. **Use the `--force` flag** — skip the "already ran today" guard in config if needed.
+5. **Use `--force` carefully** — it bypasses both the "already ran today" guard and lock acquisition.
+6. **Set `schedule`** on tasks you want to automate via systemd timers.
+7. **Use notification hooks** for alerts — `on_failure` is ideal for Slack/webhook notifications.
