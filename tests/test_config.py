@@ -52,21 +52,31 @@ class TestLoadConfig:
 
     def test_expands_tilde_in_paths(self, config_dir: Path) -> None:
         cfg = config_dir / "config.yaml"
-        cfg.write_text(yaml.dump({
-            "state_dir": "~/docket/state.db",
-            "tasks_dir": "~/docket/tasks",
-        }))
+        cfg.write_text(
+            yaml.dump(
+                {
+                    "state_dir": "~/docket/state.db",
+                    "tasks_dir": "~/docket/tasks",
+                }
+            )
+        )
         config = load_config(cfg)
         assert "~" not in config["state_dir"]
         assert "~" not in config["tasks_dir"]
 
-    def test_expands_env_vars_in_paths(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_expands_env_vars_in_paths(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setenv("DOCKET_HOME", str(tmp_path))
         cfg = tmp_path / "config.yaml"
-        cfg.write_text(yaml.dump({
-            "state_dir": "$DOCKET_HOME/state.db",
-            "tasks_dir": "$DOCKET_HOME/tasks",
-        }))
+        cfg.write_text(
+            yaml.dump(
+                {
+                    "state_dir": "$DOCKET_HOME/state.db",
+                    "tasks_dir": "$DOCKET_HOME/tasks",
+                }
+            )
+        )
         config = load_config(cfg)
         assert str(tmp_path) in config["state_dir"]
 

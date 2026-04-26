@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
-from unittest.mock import patch
 
+import pytest
 import yaml
 from click.testing import CliRunner
 
 from docket.cli import cli
-from docket.config import DEFAULT_CONFIG_PATH
 
 
 class TestConfigureCommand:
     """Tests for the `docket configure` command."""
 
-    def test_creates_default_config_if_missing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_creates_default_config_if_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """When config.yaml doesn't exist, configure creates it with defaults."""
         config_path = tmp_path / ".docket" / "config.yaml"
         monkeypatch.setattr("docket.cli.DEFAULT_CONFIG_PATH", config_path)
@@ -68,7 +68,9 @@ class TestConfigureCommand:
         runner = CliRunner()
         result = runner.invoke(cli, ["configure"], input="n\n")
         # Should report the invalid YAML and abort when user says no to re-edit.
-        assert result.exit_code != 0 or "Invalid YAML" in (result.output + (result.exception or "").__str__())
+        assert result.exit_code != 0 or "Invalid YAML" in (
+            result.output + (result.exception or "").__str__()
+        )
 
     def test_falls_back_to_vi(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """When $EDITOR is unset, falls back to 'vi'."""

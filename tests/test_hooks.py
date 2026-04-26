@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import pytest
@@ -53,7 +52,7 @@ class TestListOfCommands:
         hooks = Hooks(cfg)
         results = hooks.run_hooks("on_success")
         assert len(results) == 2
-        assert results[0][2].strip() == "first"   # stdout of first
+        assert results[0][2].strip() == "first"  # stdout of first
         assert results[1][2].strip() == "second"  # stdout of second
 
     def test_list_with_mixed_exit_codes(self) -> None:

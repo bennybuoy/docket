@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
 from typing import Any
@@ -53,9 +52,7 @@ class BackupTask(BaseTask):
                 dry_run=True,
             )
 
-    def _run_rclone(
-        self, source: str, remote: str, extra_args: list[str], dry: bool
-    ) -> TaskResult:
+    def _run_rclone(self, source: str, remote: str, extra_args: list[str], dry: bool) -> TaskResult:
         if not shutil.which("rclone"):
             return TaskResult(
                 ok=False,
@@ -87,9 +84,7 @@ class BackupTask(BaseTask):
             dry_run=dry,
         )
 
-    def _run_rsync(
-        self, source: str, remote: str, extra_args: list[str], dry: bool
-    ) -> TaskResult:
+    def _run_rsync(self, source: str, remote: str, extra_args: list[str], dry: bool) -> TaskResult:
         if not shutil.which("rsync"):
             return TaskResult(
                 ok=False,

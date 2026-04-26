@@ -7,19 +7,15 @@ logic, hook execution, JSON output, and state recording.
 from __future__ import annotations
 
 import json
-import os
-import re
 import time
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 import yaml
 from click.testing import CliRunner
 
 from docket.cli import cli
-from docket.config import DEFAULT_CONFIG_PATH
 from docket.lockfile import LockFile
 from docket.state import StateStore
 
@@ -42,7 +38,7 @@ def _extract_json(output: str) -> dict[str, Any]:
         if escape:
             escape = False
             continue
-        if ch == '\\' and in_string:
+        if ch == "\\" and in_string:
             escape = True
             continue
         if ch == '"' and not escape:
@@ -50,14 +46,14 @@ def _extract_json(output: str) -> dict[str, Any]:
             continue
         if in_string:
             continue
-        if ch == '{':
+        if ch == "{":
             if depth == 0:
                 start = i
             depth += 1
-        elif ch == '}':
+        elif ch == "}":
             depth -= 1
             if depth == 0 and start >= 0:
-                objects.append(output[start:i + 1])
+                objects.append(output[start : i + 1])
                 start = -1
 
     if not objects:
@@ -70,6 +66,7 @@ def _extract_json(output: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
 
 @pytest.fixture
 def runner() -> CliRunner:
@@ -100,10 +97,7 @@ def docket_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     cfg_file = home / "config.yaml"
     cfg_file.write_text(yaml.dump(config, default_flow_style=False))
 
-    original = DEFAULT_CONFIG_PATH
-    monkeypatch.setattr(
-        "docket.config.DEFAULT_CONFIG_PATH", cfg_file
-    )
+    monkeypatch.setattr("docket.config.DEFAULT_CONFIG_PATH", cfg_file)
     yield home
 
     # Ensure no stale locks from tests leak out.
@@ -145,6 +139,7 @@ def _write_config(docket_env: Path, tasks_config: dict[str, Any]) -> None:
 # ===========================================================================
 # TestRunIntegration — Full run command lifecycle
 # ===========================================================================
+
 
 class TestRunIntegration:
     """End-to-end tests for `docket run` happy paths and guards."""
@@ -239,6 +234,7 @@ class TestRunIntegration:
 # TestRunLockIntegration — Lock file behavior through CLI
 # ===========================================================================
 
+
 class TestRunLockIntegration:
     """Lock acquisition / release via the CLI run command."""
 
@@ -326,12 +322,13 @@ class TestRunLockIntegration:
 # TestRunRetryIntegration — Retry with exponential backoff
 # ===========================================================================
 
+
 class TestRunRetryIntegration:
     """Retry logic exercised through the full CLI run path."""
 
     def _write_flaky_task(self, tasks_dir: Path) -> None:
         """Create a drop-in task that fails once then succeeds."""
-        flaky_code = '''\
+        flaky_code = """\
 from docket.task import BaseTask, TaskResult
 from typing import Any
 
@@ -350,12 +347,12 @@ class FlakyTask(BaseTask):
 
     def dry_run(self, config: dict[str, Any]) -> TaskResult:
         return TaskResult(ok=True, summary="dry-run", dry_run=True)
-'''
+"""
         (tasks_dir / "flaky_task.py").write_text(flaky_code)
 
     def _write_failing_task(self, tasks_dir: Path) -> None:
         """Create a drop-in task that always fails."""
-        fail_code = '''\
+        fail_code = """\
 from docket.task import BaseTask, TaskResult
 from typing import Any
 
@@ -372,7 +369,7 @@ class AlwaysFailTask(BaseTask):
 
     def dry_run(self, config: dict[str, Any]) -> TaskResult:
         return TaskResult(ok=True, summary="dry-run", dry_run=True)
-'''
+"""
         (tasks_dir / "always_fail.py").write_text(fail_code)
 
     def test_retry_count_in_json_output(
@@ -384,9 +381,12 @@ class AlwaysFailTask(BaseTask):
         """A task with ``retry: 2`` that fails once should show retry_count >= 1."""
         self._write_flaky_task(tasks_dir)
 
-        _write_config(docket_env, {
-            "flaky-task": {"retry": 2},
-        })
+        _write_config(
+            docket_env,
+            {
+                "flaky-task": {"retry": 2},
+            },
+        )
 
         result = runner.invoke(cli, ["--json", "run", "flaky-task", "--force"])
         assert result.exit_code == 0, result.output
@@ -404,9 +404,12 @@ class AlwaysFailTask(BaseTask):
         """With ``retry: 0`` (default), a failing task should not retry."""
         self._write_failing_task(tasks_dir)
 
-        _write_config(docket_env, {
-            "always-fail": {"retry": 0},
-        })
+        _write_config(
+            docket_env,
+            {
+                "always-fail": {"retry": 0},
+            },
+        )
 
         result = runner.invoke(cli, ["--json", "run", "always-fail", "--force"])
         # Task fails → exit_code 1
@@ -421,6 +424,7 @@ class AlwaysFailTask(BaseTask):
 # TestRunHooksIntegration — Notification hooks
 # ===========================================================================
 
+
 class TestRunHooksIntegration:
     """Hook execution triggered by the CLI run command."""
 
@@ -430,12 +434,15 @@ class TestRunHooksIntegration:
         docket_env: Path,
     ) -> None:
         """``on_success`` hook output should appear in JSON response."""
-        _write_config(docket_env, {
-            "health-check": {
-                "checks": ["disk"],
-                "on_success": "echo success_hook_ran",
+        _write_config(
+            docket_env,
+            {
+                "health-check": {
+                    "checks": ["disk"],
+                    "on_success": "echo success_hook_ran",
+                },
             },
-        })
+        )
 
         result = runner.invoke(cli, ["--json", "run", "health-check", "--force"])
         assert result.exit_code == 0, result.output
@@ -456,7 +463,7 @@ class TestRunHooksIntegration:
     ) -> None:
         """``on_failure`` hook should execute when the task fails."""
         # Write a drop-in task that always fails
-        fail_code = '''\
+        fail_code = """\
 from docket.task import BaseTask, TaskResult
 from typing import Any
 
@@ -470,14 +477,17 @@ class FailTask(BaseTask):
 
     def dry_run(self, config: dict[str, Any]) -> TaskResult:
         return TaskResult(ok=True, summary="dry-run", dry_run=True)
-'''
+"""
         (tasks_dir / "fail_task.py").write_text(fail_code)
 
-        _write_config(docket_env, {
-            "fail-task": {
-                "on_failure": "echo failure_hook_ran",
+        _write_config(
+            docket_env,
+            {
+                "fail-task": {
+                    "on_failure": "echo failure_hook_ran",
+                },
             },
-        })
+        )
 
         result = runner.invoke(cli, ["--json", "run", "fail-task", "--force"])
         # Task fails → exit_code 1
@@ -496,12 +506,15 @@ class FailTask(BaseTask):
         docket_env: Path,
     ) -> None:
         """A failing ``on_success`` hook must not make the task report failure."""
-        _write_config(docket_env, {
-            "health-check": {
-                "checks": ["disk"],
-                "on_success": "exit 1",
+        _write_config(
+            docket_env,
+            {
+                "health-check": {
+                    "checks": ["disk"],
+                    "on_success": "exit 1",
+                },
             },
-        })
+        )
 
         result = runner.invoke(cli, ["--json", "run", "health-check", "--force"])
         assert result.exit_code == 0, result.output
@@ -525,12 +538,15 @@ class FailTask(BaseTask):
         # Patch timeout down to 1s to keep the test fast.
         monkeypatch.setattr(hooks_mod.Hooks, "TIMEOUT", 1)
 
-        _write_config(docket_env, {
-            "health-check": {
-                "checks": ["disk"],
-                "on_success": "sleep 60",
+        _write_config(
+            docket_env,
+            {
+                "health-check": {
+                    "checks": ["disk"],
+                    "on_success": "sleep 60",
+                },
             },
-        })
+        )
 
         start = time.time()
         result = runner.invoke(cli, ["--json", "run", "health-check", "--force"])

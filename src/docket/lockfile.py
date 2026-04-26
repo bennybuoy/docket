@@ -5,7 +5,6 @@ from __future__ import annotations
 import fcntl
 import logging
 import os
-import signal
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional

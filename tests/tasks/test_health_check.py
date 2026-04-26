@@ -2,12 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
 from unittest.mock import MagicMock, patch
 
-import pytest
-
-from docket.task import TaskResult
 from docket.tasks.health_check import HealthCheckTask
 
 
@@ -95,10 +91,12 @@ class TestHealthCheckTask:
     def test_systemd_units_all_active(self, mock_run: MagicMock, mock_which: MagicMock) -> None:
         mock_run.return_value = MagicMock(stdout="active", returncode=0)
         task = HealthCheckTask()
-        result = task.run({
-            "checks": ["systemd-units"],
-            "systemd_units": ["sshd", "nginx"],
-        })
+        result = task.run(
+            {
+                "checks": ["systemd-units"],
+                "systemd_units": ["sshd", "nginx"],
+            }
+        )
         assert result.ok
         assert result.details["systemd-units"]["ok"] is True
 
@@ -110,10 +108,12 @@ class TestHealthCheckTask:
             MagicMock(stdout="failed", returncode=3),
         ]
         task = HealthCheckTask()
-        result = task.run({
-            "checks": ["systemd-units"],
-            "systemd_units": ["sshd", "broken-service"],
-        })
+        result = task.run(
+            {
+                "checks": ["systemd-units"],
+                "systemd_units": ["sshd", "broken-service"],
+            }
+        )
         assert not result.ok
         assert "broken-service" in result.details["systemd-units"]["failed_units"]
 

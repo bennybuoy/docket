@@ -73,7 +73,9 @@ class Hooks:
             return [raw]
         if isinstance(raw, list):
             return [str(c) for c in raw]
-        logger.warning("Hook value for %s must be str or list, got %s", hook_type, type(raw).__name__)
+        logger.warning(
+            "Hook value for %s must be str or list, got %s", hook_type, type(raw).__name__
+        )
         return []
 
     @staticmethod

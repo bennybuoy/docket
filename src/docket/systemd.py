@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
@@ -31,28 +30,44 @@ def cron_to_systemd(cron_expr: str) -> str:
         return "*:*"
 
     # Every N minutes: */N * * * * → *:0/N
-    if (minute.startswith("*/") and hour == "*" and day_of_month == "*"
-            and month == "*" and day_of_week == "*"):
+    if (
+        minute.startswith("*/")
+        and hour == "*"
+        and day_of_month == "*"
+        and month == "*"
+        and day_of_week == "*"
+    ):
         n = minute[2:]
         if n == "1":
             return "*:*"
         return f"*:0/{n}"
 
     # Every N hours on the hour: 0 */N * * * → *:*:0/N
-    if (minute == "0" and hour.startswith("*/") and day_of_month == "*"
-            and month == "*" and day_of_week == "*"):
+    if (
+        minute == "0"
+        and hour.startswith("*/")
+        and day_of_month == "*"
+        and month == "*"
+        and day_of_week == "*"
+    ):
         n = hour[2:]
         return f"*:*:0/{n}"
 
     # Every hour on the hour: 0 * * * * → *-*-* *:00:00
-    if (minute not in ("*",) and not minute.startswith("*/")
-            and hour == "*" and day_of_month == "*"
-            and month == "*" and day_of_week == "*"):
+    if (
+        minute not in ("*",)
+        and not minute.startswith("*/")
+        and hour == "*"
+        and day_of_month == "*"
+        and month == "*"
+        and day_of_week == "*"
+    ):
         return f"*-*-* *:{int(minute):02d}:00"
 
     # Specific day of week + time: MM HH * * D → Day *-*-* HH:MM:00
     day_map = {
-        "0": "Sun", "7": "Sun",
+        "0": "Sun",
+        "7": "Sun",
         "1": "Mon",
         "2": "Tue",
         "3": "Wed",
@@ -60,24 +75,42 @@ def cron_to_systemd(cron_expr: str) -> str:
         "5": "Fri",
         "6": "Sat",
     }
-    if (day_of_week in day_map and day_of_month == "*" and month == "*"
-            and minute not in ("*",) and not minute.startswith("*/")
-            and hour not in ("*",) and not hour.startswith("*/")):
+    if (
+        day_of_week in day_map
+        and day_of_month == "*"
+        and month == "*"
+        and minute not in ("*",)
+        and not minute.startswith("*/")
+        and hour not in ("*",)
+        and not hour.startswith("*/")
+    ):
         weekday = day_map[day_of_week]
         return f"{weekday} *-*-* {int(hour):02d}:{int(minute):02d}:00"
 
     # Specific day of month + time: MM HH D * * → *-*-D HH:MM:00
-    if (day_of_month != "*" and month == "*" and day_of_week == "*"
-            and minute not in ("*",) and not minute.startswith("*/")
-            and hour not in ("*",) and not hour.startswith("*/")):
+    if (
+        day_of_month != "*"
+        and month == "*"
+        and day_of_week == "*"
+        and minute not in ("*",)
+        and not minute.startswith("*/")
+        and hour not in ("*",)
+        and not hour.startswith("*/")
+    ):
         return f"*-*-{int(day_of_month):02d} {int(hour):02d}:{int(minute):02d}:00"
 
     # Specific hour and minute with all days: MM HH * * * → *-*-* HH:MM:00
     # This must come AFTER the day-of-week and day-of-month checks so those
     # more specific patterns match first.
-    if (day_of_month == "*" and month == "*" and day_of_week == "*"
-            and minute not in ("*",) and not minute.startswith("*/")
-            and hour not in ("*",) and not hour.startswith("*/")):
+    if (
+        day_of_month == "*"
+        and month == "*"
+        and day_of_week == "*"
+        and minute not in ("*",)
+        and not minute.startswith("*/")
+        and hour not in ("*",)
+        and not hour.startswith("*/")
+    ):
         return f"*-*-* {int(hour):02d}:{int(minute):02d}:00"
 
     # Fallback: pass through the original expression.
@@ -172,8 +205,4 @@ def get_scheduled_tasks(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
     tasks = config.get("tasks", {})
     if not isinstance(tasks, dict):
         return {}
-    return {
-        name: cfg
-        for name, cfg in tasks.items()
-        if isinstance(cfg, dict) and "schedule" in cfg
-    }
+    return {name: cfg for name, cfg in tasks.items() if isinstance(cfg, dict) and "schedule" in cfg}

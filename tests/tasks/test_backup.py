@@ -2,13 +2,8 @@
 
 from __future__ import annotations
 
-import shutil
-from typing import Any
 from unittest.mock import MagicMock, patch
 
-import pytest
-
-from docket.task import TaskResult
 from docket.tasks.backup import BackupTask
 
 
@@ -110,12 +105,14 @@ class TestBackupTask:
     def test_extra_args_passed(self, mock_run: MagicMock, mock_which: MagicMock) -> None:
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
         task = BackupTask()
-        result = task.run({
-            "tool": "rclone",
-            "source": "/src",
-            "remote": "remote:dst",
-            "extra_args": ["--verbose", "--transfers", "4"],
-        })
+        task.run(
+            {
+                "tool": "rclone",
+                "source": "/src",
+                "remote": "remote:dst",
+                "extra_args": ["--verbose", "--transfers", "4"],
+            }
+        )
         cmd = mock_run.call_args[0][0]
         assert "--verbose" in cmd
         assert "--transfers" in cmd

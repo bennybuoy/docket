@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from docket.systemd import (
     cron_to_systemd,
     generate_service_unit,
@@ -14,8 +12,8 @@ from docket.systemd import (
     install_units,
 )
 
-
 # ── cron_to_systemd ──────────────────────────────────────────────────────────
+
 
 class TestCronToSystemd:
     """Tests for the cron_to_systemd converter."""
@@ -69,6 +67,7 @@ class TestCronToSystemd:
 
 # ── Unit generation ──────────────────────────────────────────────────────────
 
+
 class TestGenerateServiceUnit:
     """Tests for service unit file generation."""
 
@@ -120,6 +119,7 @@ class TestGenerateTimerUnit:
 
 # ── install_units ────────────────────────────────────────────────────────────
 
+
 class TestInstallUnits:
     """Tests for writing unit files to disk."""
 
@@ -155,6 +155,7 @@ class TestInstallUnits:
 
 
 # ── get_scheduled_tasks ──────────────────────────────────────────────────────
+
 
 class TestGetScheduledTasks:
     """Tests for extracting scheduled tasks from config."""

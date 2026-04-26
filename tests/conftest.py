@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -29,11 +27,15 @@ def config_dir(tmp_path: Path) -> Path:
 def config_file(config_dir: Path) -> Path:
     """Create a minimal config file and return its path."""
     cfg = config_dir / "config.yaml"
-    cfg.write_text(yaml.dump({
-        "state_dir": str(config_dir / "state.db"),
-        "tasks_dir": str(config_dir / "tasks"),
-        "tasks": {},
-    }))
+    cfg.write_text(
+        yaml.dump(
+            {
+                "state_dir": str(config_dir / "state.db"),
+                "tasks_dir": str(config_dir / "tasks"),
+                "tasks": {},
+            }
+        )
+    )
     return cfg
 
 

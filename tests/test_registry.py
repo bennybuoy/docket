@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -75,7 +74,7 @@ class TestRegistryEntryPoints:
 class TestRegistryDirectory:
     def test_scan_directory_finds_tasks(self, tasks_dir: Path) -> None:
         # Write a drop-in task file.
-        code = '''
+        code = """
 from docket.task import BaseTask, TaskResult
 
 class DropInTask(BaseTask):
@@ -87,7 +86,7 @@ class DropInTask(BaseTask):
 
     def dry_run(self, config):
         return TaskResult(ok=True, summary="would run dropin", dry_run=True)
-'''
+"""
         (tasks_dir / "dropin.py").write_text(code)
 
         registry = Registry(tasks_dir=tasks_dir)
@@ -98,17 +97,17 @@ class DropInTask(BaseTask):
         # No Python files in the directory.
         registry = Registry(tasks_dir=tasks_dir)
         # Entry-point tasks may still exist, but no drop-in tasks.
-        tasks = registry.discover()
+        registry.discover()
         # Just confirm it doesn't crash.
 
     def test_scan_nonexistent_directory(self, tmp_path: Path) -> None:
         registry = Registry(tasks_dir=tmp_path / "nope")
         # Should not crash, just return entry-point tasks.
-        tasks = registry.discover()
+        registry.discover()
 
     def test_entry_points_override_dropin(self, tasks_dir: Path) -> None:
         # Create a drop-in task with the same name as an entry-point task.
-        code = '''
+        code = """
 from docket.task import BaseTask, TaskResult
 
 class BackupOverride(BaseTask):
@@ -120,7 +119,7 @@ class BackupOverride(BaseTask):
 
     def dry_run(self, config):
         return TaskResult(ok=True, summary="would override", dry_run=True)
-'''
+"""
         (tasks_dir / "backup.py").write_text(code)
         registry = Registry(tasks_dir=tasks_dir)
         tasks = registry.discover()

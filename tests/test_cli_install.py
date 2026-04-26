@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 import yaml
 from click.testing import CliRunner
 
-from docket.cli import cli
 import docket.config as cfg_mod
+from docket.cli import cli
 
 
 @pytest.fixture
@@ -81,13 +80,16 @@ class TestInstallList:
             assert result.exit_code == 0
             assert "backup" in result.output
             assert "sync" in result.output
-            assert "health-check" not in result.output or "schedule" not in result.output.lower().split("health-check")[0] if "health-check" in result.output else True
+            assert (
+                "health-check" not in result.output
+                or "schedule" not in result.output.lower().split("health-check")[0]
+                if "health-check" in result.output
+                else True
+            )
         finally:
             cfg_mod.DEFAULT_CONFIG_PATH = original
 
-    def test_list_json(
-        self, runner: CliRunner, docket_home_with_schedules: Path
-    ) -> None:
+    def test_list_json(self, runner: CliRunner, docket_home_with_schedules: Path) -> None:
         original = cfg_mod.DEFAULT_CONFIG_PATH
         cfg_mod.DEFAULT_CONFIG_PATH = docket_home_with_schedules / "config.yaml"
         try:

@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
-from docket.state import StateError, StateStore
+from docket.state import StateStore
 
 
 class TestStateStore:

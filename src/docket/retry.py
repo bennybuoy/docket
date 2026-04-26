@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Callable, TypeVar
+from typing import Callable, TypeVar
 
 logger = logging.getLogger("docket")
 
@@ -42,7 +42,7 @@ def retry(
         except Exception as exc:
             last_exc = exc
             if attempt < max_retries:
-                wait = min(backoff_base ** attempt, max_wait)
+                wait = min(backoff_base**attempt, max_wait)
                 logger.warning(
                     "Attempt %d/%d failed: %s — retrying in %.1fs",
                     attempt + 1,

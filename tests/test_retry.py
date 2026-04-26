@@ -36,12 +36,14 @@ class TestRetrySuccessAfterRetries:
         assert fn.call_count == 2
 
     def test_succeeds_after_multiple_failures(self) -> None:
-        fn = MagicMock(side_effect=[
-            ValueError("fail1"),
-            ValueError("fail2"),
-            ValueError("fail3"),
-            "finally",
-        ])
+        fn = MagicMock(
+            side_effect=[
+                ValueError("fail1"),
+                ValueError("fail2"),
+                ValueError("fail3"),
+                "finally",
+            ]
+        )
         result = retry(fn, max_retries=3, backoff_base=0.01)
         assert result == "finally"
         assert fn.call_count == 4
@@ -70,16 +72,17 @@ class TestRetryExponentialBackoff:
     def test_backoff_increases_exponentially(self) -> None:
         """Verify that wait times increase with each attempt."""
         calls_at: list[float] = []
-        original_sleep = time.sleep
 
         def mock_sleep(seconds: float) -> None:
             calls_at.append(seconds)
 
-        fn = MagicMock(side_effect=[
-            ValueError("1"),
-            ValueError("2"),
-            ValueError("3"),
-        ])
+        fn = MagicMock(
+            side_effect=[
+                ValueError("1"),
+                ValueError("2"),
+                ValueError("3"),
+            ]
+        )
 
         with pytest.MonkeyPatch.context() as m:
             m.setattr(time, "sleep", mock_sleep)
@@ -102,11 +105,13 @@ class TestRetryMaxWait:
         def mock_sleep(seconds: float) -> None:
             sleep_times.append(seconds)
 
-        fn = MagicMock(side_effect=[
-            ValueError("1"),
-            ValueError("2"),
-            ValueError("3"),
-        ])
+        fn = MagicMock(
+            side_effect=[
+                ValueError("1"),
+                ValueError("2"),
+                ValueError("3"),
+            ]
+        )
 
         with pytest.MonkeyPatch.context() as m:
             m.setattr(time, "sleep", mock_sleep)
@@ -129,10 +134,12 @@ class TestRetryCustomBackoffBase:
         def mock_sleep(seconds: float) -> None:
             sleep_times.append(seconds)
 
-        fn = MagicMock(side_effect=[
-            ValueError("1"),
-            ValueError("2"),
-        ])
+        fn = MagicMock(
+            side_effect=[
+                ValueError("1"),
+                ValueError("2"),
+            ]
+        )
 
         with pytest.MonkeyPatch.context() as m:
             m.setattr(time, "sleep", mock_sleep)
@@ -148,11 +155,13 @@ class TestRetryCustomBackoffBase:
         def mock_sleep(seconds: float) -> None:
             sleep_times.append(seconds)
 
-        fn = MagicMock(side_effect=[
-            ValueError("1"),
-            ValueError("2"),
-            ValueError("3"),
-        ])
+        fn = MagicMock(
+            side_effect=[
+                ValueError("1"),
+                ValueError("2"),
+                ValueError("3"),
+            ]
+        )
 
         with pytest.MonkeyPatch.context() as m:
             m.setattr(time, "sleep", mock_sleep)

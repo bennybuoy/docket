@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import json
-import os
 from pathlib import Path
-from typing import Any
 
 import pytest
 import yaml
@@ -55,6 +52,7 @@ class TestListCommand:
         config_path = docket_home / "config.yaml"
         # Patch DEFAULT_CONFIG_PATH in config module.
         import docket.config as cfg_mod
+
         original = cfg_mod.DEFAULT_CONFIG_PATH
         cfg_mod.DEFAULT_CONFIG_PATH = config_path
         try:
@@ -66,6 +64,7 @@ class TestListCommand:
 
     def test_list_json_mode(self, runner: CliRunner, docket_home: Path) -> None:
         import docket.config as cfg_mod
+
         original = cfg_mod.DEFAULT_CONFIG_PATH
         cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
         try:
@@ -78,6 +77,7 @@ class TestListCommand:
 class TestStatusCommand:
     def test_status_no_runs(self, runner: CliRunner, docket_home: Path) -> None:
         import docket.config as cfg_mod
+
         original = cfg_mod.DEFAULT_CONFIG_PATH
         cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
         try:
@@ -89,6 +89,7 @@ class TestStatusCommand:
 
     def test_status_json_no_runs(self, runner: CliRunner, docket_home: Path) -> None:
         import docket.config as cfg_mod
+
         original = cfg_mod.DEFAULT_CONFIG_PATH
         cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
         try:
@@ -101,6 +102,7 @@ class TestStatusCommand:
 class TestDescribeCommand:
     def test_describe_unknown_task(self, runner: CliRunner, docket_home: Path) -> None:
         import docket.config as cfg_mod
+
         original = cfg_mod.DEFAULT_CONFIG_PATH
         cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
         try:
@@ -113,18 +115,22 @@ class TestDescribeCommand:
 class TestRunForceSkipsLock:
     """Test that --force skips lock acquisition."""
 
-    def test_force_skips_lock(self, runner: CliRunner, docket_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_force_skips_lock(
+        self, runner: CliRunner, docket_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         import docket.config as cfg_mod
+
         original = cfg_mod.DEFAULT_CONFIG_PATH
         cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
 
         # Create a fake lock file to simulate another process holding the lock
         from docket.lockfile import LockFile
+
         lock = LockFile(task_name="backup")
         lock.path.parent.mkdir(parents=True, exist_ok=True)
         # Write a stale-looking lock with a dead PID so is_locked would return True initially
         # but we'll also hold the lock via fcntl to truly test
-        lock.path.write_text(f"pid=999999999\ntimestamp=2025-01-01T00:00:00\n")
+        lock.path.write_text("pid=999999999\ntimestamp=2025-01-01T00:00:00\n")
 
         try:
             # Without --force, the lock check should see stale PID → clean it, then try to acquire
@@ -146,6 +152,7 @@ class TestRunForceSkipsLock:
 class TestDoctorCommand:
     def test_doctor_runs(self, runner: CliRunner, docket_home: Path) -> None:
         import docket.config as cfg_mod
+
         original = cfg_mod.DEFAULT_CONFIG_PATH
         cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
         try:

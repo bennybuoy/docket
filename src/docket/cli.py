@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -14,19 +13,31 @@ import click
 import yaml
 
 from docket import __version__
-from docket.config import ConfigError, DEFAULT_CONFIG_PATH, get_task_config, load_config
+from docket.config import DEFAULT_CONFIG_PATH, get_task_config, load_config
 from docket.hooks import Hooks
 from docket.lockfile import LockFile
 from docket.logging import setup_logging
 from docket.registry import Registry, RegistryError
 from docket.retry import retry
 from docket.state import StateError, StateStore
-from docket.systemd import cron_to_systemd, generate_service_unit, generate_timer_unit, get_scheduled_tasks, install_units
-from docket.task import BaseTask, TaskResult
+from docket.systemd import (
+    cron_to_systemd,
+    generate_service_unit,
+    generate_timer_unit,
+    get_scheduled_tasks,
+    install_units,
+)
+from docket.task import TaskResult
 
 logger = logging.getLogger("docket.cli")
 
-def _build_result_output(result: TaskResult, json_mode: bool, retry_count: int = 0, hook_results: list[tuple[str, int, str, str]] | None = None) -> str:
+
+def _build_result_output(
+    result: TaskResult,
+    json_mode: bool,
+    retry_count: int = 0,
+    hook_results: list[tuple[str, int, str, str]] | None = None,
+) -> str:
     """Format a TaskResult for terminal output or JSON consumption."""
     if json_mode:
         payload: dict[str, Any] = {
@@ -52,7 +63,9 @@ def _build_result_output(result: TaskResult, json_mode: bool, retry_count: int =
 @click.group()
 @click.version_option(version=__version__, prog_name="docket")
 @click.option("-v", "--verbose", count=True, help="Increase verbosity (-v INFO, -vv DEBUG).")
-@click.option("--json", "json_mode", is_flag=True, help="Output structured JSON for agent consumption.")
+@click.option(
+    "--json", "json_mode", is_flag=True, help="Output structured JSON for agent consumption."
+)
 @click.pass_context
 def cli(ctx: click.Context, verbose: int, json_mode: bool) -> None:
     """Docket — Deterministic task runner for AI agents."""
@@ -79,11 +92,13 @@ def list_tasks(ctx: click.Context) -> None:
             entries = []
             for name, cls in sorted(tasks.items()):
                 rec = state.get(name)
-                entries.append({
-                    "name": name,
-                    "description": cls.description,
-                    "last_run": rec,
-                })
+                entries.append(
+                    {
+                        "name": name,
+                        "description": cls.description,
+                        "last_run": rec,
+                    }
+                )
             click.echo(json.dumps(entries, indent=2, default=str))
         else:
             if not tasks:
@@ -99,7 +114,9 @@ def list_tasks(ctx: click.Context) -> None:
 
 @cli.command()
 @click.argument("task_name")
-@click.option("--dry-run", is_flag=True, help="Preview what the task would do without side effects.")
+@click.option(
+    "--dry-run", is_flag=True, help="Preview what the task would do without side effects."
+)
 @click.option("--force", is_flag=True, help="Skip 'already ran today' guard and lock acquisition.")
 @click.pass_context
 def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
@@ -127,9 +144,15 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
                 now = datetime.now(timezone.utc)
                 if last.date() == now.date():
                     if not json_mode:
-                        click.echo(f"Task '{task_name}' already ran successfully today. Use --force to override.")
+                        click.echo(
+                            f"Task '{task_name}' already ran today. Use --force to override."
+                        )
                     else:
-                        click.echo(json.dumps({"skipped": True, "reason": "already_ran_today", "task": task_name}))
+                        click.echo(
+                            json.dumps(
+                                {"skipped": True, "reason": "already_ran_today", "task": task_name}
+                            )
+                        )
                     ctx.exit(0)
                     return
 
@@ -141,7 +164,11 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
                 lock.clean_stale()
                 if not lock.acquire():
                     pid = lock._read_pid()
-                    msg = f"Task '{task_name}' is already running (PID {pid})" if pid else f"Task '{task_name}' is already running"
+                    msg = (
+                        f"Task '{task_name}' is already running (PID {pid})"
+                        if pid
+                        else f"Task '{task_name}' is already running"
+                    )
                     if json_mode:
                         click.echo(json.dumps({"error": msg, "task": task_name}))
                     else:
@@ -151,7 +178,14 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
             else:
                 if not lock.acquire():
                     if json_mode:
-                        click.echo(json.dumps({"error": f"Cannot acquire lock for '{task_name}'", "task": task_name}))
+                        click.echo(
+                            json.dumps(
+                                {
+                                    "error": f"Cannot acquire lock for '{task_name}'",
+                                    "task": task_name,
+                                }
+                            )
+                        )
                     else:
                         click.echo(f"Cannot acquire lock for '{task_name}'")
                     ctx.exit(1)
@@ -180,6 +214,7 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
 
                     class TaskExecutionError(Exception):
                         """Wraps a failed TaskResult for retry logic."""
+
                         def __init__(self, result: TaskResult) -> None:
                             self.result = result
                             super().__init__(result.summary)
@@ -220,7 +255,12 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
             )
 
             # Output.
-            output = _build_result_output(result, json_mode, retry_count=retry_count, hook_results=hook_results if hook_results else None)
+            output = _build_result_output(
+                result,
+                json_mode,
+                retry_count=retry_count,
+                hook_results=hook_results if hook_results else None,
+            )
             if json_mode:
                 click.echo(output)
             else:
@@ -287,11 +327,17 @@ def describe(ctx: click.Context, task_name: str) -> None:
     task_config = get_task_config(config, task_name)
 
     if json_mode:
-        click.echo(json.dumps({
-            "name": task_cls.name,
-            "description": task_cls.description,
-            "config": task_config,
-        }, indent=2, default=str))
+        click.echo(
+            json.dumps(
+                {
+                    "name": task_cls.name,
+                    "description": task_cls.description,
+                    "config": task_config,
+                },
+                indent=2,
+                default=str,
+            )
+        )
     else:
         click.echo(f"Task: {task_cls.name}")
         click.echo(f"Description: {task_cls.description}")
@@ -303,10 +349,18 @@ def describe(ctx: click.Context, task_name: str) -> None:
 
 @cli.command()
 @click.argument("task_name", required=False)
-@click.option("--list", "list_only", is_flag=True, help="Show what would be generated without writing files.")
-@click.option("--output-dir", default=None, help="Write units to this directory instead of ~/.config/systemd/user/.")
+@click.option(
+    "--list", "list_only", is_flag=True, help="Show what would be generated without writing files."
+)
+@click.option(
+    "--output-dir",
+    default=None,
+    help="Write units to this directory instead of ~/.config/systemd/user/.",
+)
 @click.pass_context
-def install(ctx: click.Context, task_name: str | None, list_only: bool, output_dir: str | None) -> None:
+def install(
+    ctx: click.Context, task_name: str | None, list_only: bool, output_dir: str | None
+) -> None:
     """Generate systemd timer + service units for scheduled tasks."""
     config = load_config()
     json_mode = ctx.obj["json_mode"]
@@ -325,7 +379,9 @@ def install(ctx: click.Context, task_name: str | None, list_only: bool, output_d
             raise click.ClickException(f"Unknown task: {task_name}")
         if task_name not in scheduled:
             if json_mode:
-                click.echo(json.dumps({"installed": [], "message": f"Task '{task_name}' has no schedule"}))
+                click.echo(
+                    json.dumps({"installed": [], "message": f"Task '{task_name}' has no schedule"})
+                )
             else:
                 click.echo(f"Task '{task_name}' has no schedule key.")
             return
@@ -362,14 +418,19 @@ def install(ctx: click.Context, task_name: str | None, list_only: bool, output_d
         installed_paths.extend(str(p) for p in paths)
 
     if json_mode:
-        click.echo(json.dumps({
-            "installed": installed_paths,
-            "count": len(installed_paths),
-        }, indent=2))
+        click.echo(
+            json.dumps(
+                {
+                    "installed": installed_paths,
+                    "count": len(installed_paths),
+                },
+                indent=2,
+            )
+        )
     else:
         for p in installed_paths:
             click.echo(f"  Written: {p}")
-        click.echo(f"\nRun 'systemctl --user daemon-reload' to activate")
+        click.echo("\nRun 'systemctl --user daemon-reload' to activate")
 
 
 @cli.command()
@@ -399,9 +460,7 @@ def configure(ctx: click.Context) -> None:
         try:
             subprocess.run([editor, str(config_path)], check=False)
         except FileNotFoundError:
-            raise click.ClickException(
-                f"Editor '{editor}' not found. Set $EDITOR or install vi."
-            )
+            raise click.ClickException(f"Editor '{editor}' not found. Set $EDITOR or install vi.")
         except OSError as exc:
             raise click.ClickException(f"Failed to launch editor: {exc}")
 

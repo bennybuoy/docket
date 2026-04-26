@@ -65,13 +65,9 @@ class BaseTask(abc.ABC):
         """Validate name and description at instantiation time."""
         if not getattr(self, "_skip_validation", False):
             if not self.name:
-                raise TypeError(
-                    f"{type(self).__qualname__} must define a non-empty 'name'"
-                )
+                raise TypeError(f"{type(self).__qualname__} must define a non-empty 'name'")
             if not self.description:
-                raise TypeError(
-                    f"{type(self).__qualname__} must define a non-empty 'description'"
-                )
+                raise TypeError(f"{type(self).__qualname__} must define a non-empty 'description'")
 
     @abc.abstractmethod
     def run(self, config: dict[str, Any]) -> TaskResult:

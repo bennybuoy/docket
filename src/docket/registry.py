@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib
 import sys
 from pathlib import Path
-from typing import Any
 
 from docket.task import BaseTask
 
@@ -92,9 +91,7 @@ class Registry:
             try:
                 obj = ep.load()
             except Exception as exc:
-                raise RegistryError(
-                    f"Failed to load entry point '{ep.name}': {exc}"
-                ) from exc
+                raise RegistryError(f"Failed to load entry point '{ep.name}': {exc}") from exc
             if not (isinstance(obj, type) and issubclass(obj, BaseTask)):
                 raise RegistryError(
                     f"Entry point '{ep.name}' must be a BaseTask subclass, got {type(obj)}"
@@ -119,9 +116,7 @@ class Registry:
             try:
                 spec.loader.exec_module(module)
             except Exception as exc:
-                raise RegistryError(
-                    f"Failed to load drop-in task {py_file}: {exc}"
-                ) from exc
+                raise RegistryError(f"Failed to load drop-in task {py_file}: {exc}") from exc
 
             # Collect concrete BaseTask subclasses from the module.
             for attr_name in dir(module):
