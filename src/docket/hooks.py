@@ -85,8 +85,11 @@ class Hooks:
         On other errors (command not found, etc.), exit_code is the OS
         error number or ``-2``.
         """
-        # Allow shell features (pipes, redirects) via shell=True
-        # but also expand environment variables.
+        # Security note: we use shell=True to allow pipes/redirects in hook
+        # commands. Environment variable expansion is intentional (e.g. $TASK_NAME)
+        # but means that commands sourcing from untrusted YAML are effectively
+        # arbitrary shell execution. Hook commands should only come from config
+        # files the operator controls.
         expanded = os.path.expandvars(command)
         try:
             proc = subprocess.run(

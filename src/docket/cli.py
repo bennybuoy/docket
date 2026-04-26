@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -22,6 +23,8 @@ from docket.retry import retry
 from docket.state import StateError, StateStore
 from docket.systemd import cron_to_systemd, generate_service_unit, generate_timer_unit, get_scheduled_tasks, install_units
 from docket.task import BaseTask, TaskResult
+
+logger = logging.getLogger("docket.cli")
 
 def _build_result_output(result: TaskResult, json_mode: bool, retry_count: int = 0, hook_results: list[tuple[str, int, str, str]] | None = None) -> str:
     """Format a TaskResult for terminal output or JSON consumption."""
@@ -65,35 +68,33 @@ def list_tasks(ctx: click.Context) -> None:
     config = load_config()
     json_mode = ctx.obj["json_mode"]
     registry = Registry(tasks_dir=config.get("tasks_dir"))
-    state = StateStore(config["state_dir"])
 
-    try:
-        tasks = registry.discover()
-    except RegistryError as exc:
-        raise click.ClickException(str(exc)) from exc
+    with StateStore(config["state_dir"]) as state:
+        try:
+            tasks = registry.discover()
+        except RegistryError as exc:
+            raise click.ClickException(str(exc)) from exc
 
-    if json_mode:
-        entries = []
-        for name, cls in sorted(tasks.items()):
-            rec = state.get(name)
-            entries.append({
-                "name": name,
-                "description": cls.description,
-                "last_run": rec,
-            })
-        click.echo(json.dumps(entries, indent=2, default=str))
-    else:
-        if not tasks:
-            click.echo("No tasks available.")
-            return
-        for name, cls in sorted(tasks.items()):
-            rec = state.get(name)
-            status_line = ""
-            if rec:
-                status_line = f"  (last: exit={rec['exit_code']} at {rec['last_run']})"
-            click.echo(f"  {name:30s} {cls.description}{status_line}")
-
-    state.close()
+        if json_mode:
+            entries = []
+            for name, cls in sorted(tasks.items()):
+                rec = state.get(name)
+                entries.append({
+                    "name": name,
+                    "description": cls.description,
+                    "last_run": rec,
+                })
+            click.echo(json.dumps(entries, indent=2, default=str))
+        else:
+            if not tasks:
+                click.echo("No tasks available.")
+                return
+            for name, cls in sorted(tasks.items()):
+                rec = state.get(name)
+                status_line = ""
+                if rec:
+                    status_line = f"  (last: exit={rec['exit_code']} at {rec['last_run']})"
+                click.echo(f"  {name:30s} {cls.description}{status_line}")
 
 
 @cli.command()
@@ -106,7 +107,6 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
     config = load_config()
     json_mode = ctx.obj["json_mode"]
     registry = Registry(tasks_dir=config.get("tasks_dir"))
-    state = StateStore(config["state_dir"])
 
     try:
         task_cls = registry.get(task_name)
@@ -116,123 +116,120 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
     task = task_cls()
     task_config = get_task_config(config, task_name)
 
-    # Guard: skip if task already ran successfully today unless --force.
-    if not dry_run and not force:
-        prev = state.get(task_name)
-        if prev and prev["exit_code"] == 0 and not prev["dry_run"]:
-            from datetime import datetime, timezone
+    with StateStore(config["state_dir"]) as state:
+        # Guard: skip if task already ran successfully today unless --force.
+        if not dry_run and not force:
+            prev = state.get(task_name)
+            if prev and prev["exit_code"] == 0 and not prev["dry_run"]:
+                from datetime import datetime, timezone
 
-            last = datetime.fromisoformat(prev["last_run"])
-            now = datetime.now(timezone.utc)
-            if last.date() == now.date():
-                if not json_mode:
-                    click.echo(f"Task '{task_name}' already ran successfully today. Use --force to override.")
-                else:
-                    click.echo(json.dumps({"skipped": True, "reason": "already_ran_today", "task": task_name}))
-                state.close()
-                ctx.exit(0)
+                last = datetime.fromisoformat(prev["last_run"])
+                now = datetime.now(timezone.utc)
+                if last.date() == now.date():
+                    if not json_mode:
+                        click.echo(f"Task '{task_name}' already ran successfully today. Use --force to override.")
+                    else:
+                        click.echo(json.dumps({"skipped": True, "reason": "already_ran_today", "task": task_name}))
+                    ctx.exit(0)
+                    return
 
-    # --- Lock acquisition ---
-    lock: LockFile | None = None
-    if not force:
-        lock = LockFile(task_name=task_name)
-        if lock.is_locked():
-            pid = lock._read_pid()
-            # Stale lock: clean up and try to acquire
-            lock.clean_stale()
-            if not lock.acquire():
-                if pid is not None:
-                    msg = f"Task '{task_name}' is already running (PID {pid})"
-                else:
-                    msg = f"Task '{task_name}' is already running"
-                if json_mode:
-                    click.echo(json.dumps({"error": msg, "task": task_name}))
-                else:
-                    click.echo(msg)
-                state.close()
-                ctx.exit(1)
-        else:
-            if not lock.acquire():
-                if json_mode:
-                    click.echo(json.dumps({"error": f"Cannot acquire lock for '{task_name}'", "task": task_name}))
-                else:
-                    click.echo(f"Cannot acquire lock for '{task_name}'")
-                state.close()
-                ctx.exit(1)
-    # --- Execute task (with optional retry) ---
-    max_retries = int(task_config.get("retry", 0))
-    backoff_base = float(task_config.get("backoff_base", 2.0))
-    retry_count = 0
-    result: TaskResult = TaskResult(ok=False, summary="unreachable")
-    hook_results: list[tuple[str, int, str, str]] | None = None
+        # --- Lock acquisition ---
+        lock: LockFile | None = None
+        if not force:
+            lock = LockFile(task_name=task_name)
+            if lock.is_locked():
+                lock.clean_stale()
+                if not lock.acquire():
+                    pid = lock._read_pid()
+                    msg = f"Task '{task_name}' is already running (PID {pid})" if pid else f"Task '{task_name}' is already running"
+                    if json_mode:
+                        click.echo(json.dumps({"error": msg, "task": task_name}))
+                    else:
+                        click.echo(msg)
+                    ctx.exit(1)
+                    return
+            else:
+                if not lock.acquire():
+                    if json_mode:
+                        click.echo(json.dumps({"error": f"Cannot acquire lock for '{task_name}'", "task": task_name}))
+                    else:
+                        click.echo(f"Cannot acquire lock for '{task_name}'")
+                    ctx.exit(1)
+                    return
 
-    try:
-        if dry_run:
-            result = task.dry_run(task_config)
-        elif max_retries > 0:
-            # Track retry attempts externally so we can report the count.
-            attempt_counter = [0]
-
-            def _run_and_track() -> TaskResult:
-                res = task.run(task_config)
-                if res.ok:
-                    return res
-                # Convert a failed TaskResult into an exception so retry() can catch it.
-                attempt_counter[0] += 1
-                raise TaskExecutionError(res)
-
-            class TaskExecutionError(Exception):
-                """Wraps a failed TaskResult for retry logic."""
-                def __init__(self, result: TaskResult) -> None:
-                    self.result = result
-                    super().__init__(result.summary)
+        try:
+            # --- Execute task (with optional retry) ---
+            max_retries = int(task_config.get("retry", 0))
+            backoff_base = float(task_config.get("backoff_base", 2.0))
+            retry_count = 0
+            result: TaskResult | None = None
+            hook_results: list[tuple[str, int, str, str]] | None = None
 
             try:
-                result = retry(
-                    _run_and_track,
-                    max_retries=max_retries,
-                    backoff_base=backoff_base,
-                )
-            except TaskExecutionError as exc:
-                result = exc.result
-            retry_count = attempt_counter[0]
-        else:
-            result = task.run(task_config)
+                if dry_run:
+                    result = task.dry_run(task_config)
+                elif max_retries > 0:
+                    attempt_counter = [0]
 
-    except Exception as exc:
-        result = TaskResult(ok=False, summary=f"Task raised unexpected error: {exc}")
+                    def _run_and_track() -> TaskResult:
+                        res = task.run(task_config)
+                        if res.ok:
+                            return res
+                        attempt_counter[0] += 1
+                        raise TaskExecutionError(res)
 
-    # --- Run notification hooks (non-blocking) ---
-    try:
-        hooks = Hooks(task_config)
-        hook_type = "on_success" if result.ok else "on_failure"
-        hook_results = hooks.run_hooks(hook_type, result)
-    except Exception:
-        hook_results = None  # Hooks must not block task completion
+                    class TaskExecutionError(Exception):
+                        """Wraps a failed TaskResult for retry logic."""
+                        def __init__(self, result: TaskResult) -> None:
+                            self.result = result
+                            super().__init__(result.summary)
 
-    # Record state.
-    try:
-        state.record(
-            task_name=task_name,
-            exit_code=result.exit_code,
-            summary=result.summary,
-            details=result.details,
-            dry_run=result.dry_run,
-        )
-        state.close()
-    finally:
-        # Always release lock — even if hooks or state recording fail.
-        if lock is not None:
-            lock.release()
+                    try:
+                        result = retry(
+                            _run_and_track,
+                            max_retries=max_retries,
+                            backoff_base=backoff_base,
+                        )
+                    except TaskExecutionError as exc:
+                        result = exc.result
+                    retry_count = attempt_counter[0]
+                else:
+                    result = task.run(task_config)
 
-    # Output.
-    output = _build_result_output(result, json_mode, retry_count=retry_count, hook_results=hook_results if hook_results else None)
-    if json_mode:
-        click.echo(output, err=True)
-    else:
-        click.echo(output)
+            except Exception as exc:
+                result = TaskResult(ok=False, summary=f"Task raised unexpected error: {exc}")
 
-    ctx.exit(result.exit_code)
+            assert result is not None  # Guaranteed after the try/except above
+
+            # --- Run notification hooks (non-blocking) ---
+            try:
+                hooks = Hooks(task_config)
+                hook_type = "on_success" if result.ok else "on_failure"
+                hook_results = hooks.run_hooks(hook_type, result)
+            except Exception:
+                logger.exception("Hook execution failed")
+                hook_results = None
+
+            # Record state.
+            state.record(
+                task_name=task_name,
+                exit_code=result.exit_code,
+                summary=result.summary,
+                details=result.details,
+                dry_run=result.dry_run,
+            )
+
+            # Output.
+            output = _build_result_output(result, json_mode, retry_count=retry_count, hook_results=hook_results if hook_results else None)
+            if json_mode:
+                click.echo(output)
+            else:
+                click.echo(output)
+
+            ctx.exit(result.exit_code)
+        finally:
+            if lock is not None:
+                lock.release()
 
 
 @cli.command()
@@ -242,37 +239,35 @@ def status(ctx: click.Context, task_name: str | None) -> None:
     """Show last run status for all tasks or a specific task."""
     config = load_config()
     json_mode = ctx.obj["json_mode"]
-    state = StateStore(config["state_dir"])
 
-    if task_name:
-        rec = state.get(task_name)
-        if rec is None:
-            if json_mode:
-                click.echo(json.dumps({"task": task_name, "status": "never_run"}))
+    with StateStore(config["state_dir"]) as state:
+        if task_name:
+            rec = state.get(task_name)
+            if rec is None:
+                if json_mode:
+                    click.echo(json.dumps({"task": task_name, "status": "never_run"}))
+                else:
+                    click.echo(f"Task '{task_name}' has never been run.")
             else:
-                click.echo(f"Task '{task_name}' has never been run.")
+                if json_mode:
+                    click.echo(json.dumps(rec, indent=2, default=str))
+                else:
+                    status = "OK" if rec["exit_code"] == 0 else f"FAILED (exit {rec['exit_code']})"
+                    dr = " [DRY RUN]" if rec["dry_run"] else ""
+                    click.echo(f"  {rec['task_name']}: {status}{dr} at {rec['last_run']}")
+                    if rec["summary"]:
+                        click.echo(f"    {rec['summary']}")
         else:
-            if json_mode:
-                click.echo(json.dumps(rec, indent=2, default=str))
+            records = state.list_all()
+            if not records:
+                click.echo("No tasks have been run yet." if not json_mode else "[]")
+            elif json_mode:
+                click.echo(json.dumps(records, indent=2, default=str))
             else:
-                status = "OK" if rec["exit_code"] == 0 else f"FAILED (exit {rec['exit_code']})"
-                dr = " [DRY RUN]" if rec["dry_run"] else ""
-                click.echo(f"  {rec['task_name']}: {status}{dr} at {rec['last_run']}")
-                if rec["summary"]:
-                    click.echo(f"    {rec['summary']}")
-    else:
-        records = state.list_all()
-        if not records:
-            click.echo("No tasks have been run yet." if not json_mode else "[]")
-        elif json_mode:
-            click.echo(json.dumps(records, indent=2, default=str))
-        else:
-            for rec in records:
-                status = "OK" if rec["exit_code"] == 0 else f"FAIL({rec['exit_code']})"
-                dr = " [DRY]" if rec["dry_run"] else ""
-                click.echo(f"  {rec['task_name']:30s} {status}{dr}  {rec['last_run']}")
-
-    state.close()
+                for rec in records:
+                    status = "OK" if rec["exit_code"] == 0 else f"FAIL({rec['exit_code']})"
+                    dr = " [DRY]" if rec["dry_run"] else ""
+                    click.echo(f"  {rec['task_name']:30s} {status}{dr}  {rec['last_run']}")
 
 
 @cli.command()

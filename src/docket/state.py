@@ -53,6 +53,13 @@ class StateStore:
             self._conn.close()
             self._conn = None
 
+    def __enter__(self) -> StateStore:
+        self._connect()
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
     def record(
         self,
         task_name: str,
