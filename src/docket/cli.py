@@ -11,14 +11,15 @@ import click
 
 from docket import __version__
 from docket.config import ConfigError, get_task_config, load_config
+from docket.lockfile import LockFile
 from docket.logging import setup_logging
 from docket.registry import Registry, RegistryError
+from docket.retry import retry
 from docket.state import StateError, StateStore
 from docket.systemd import cron_to_systemd, generate_service_unit, generate_timer_unit, get_scheduled_tasks, install_units
 from docket.task import BaseTask, TaskResult
 
-
-def _build_result_output(result: TaskResult, json_mode: bool) -> str:
+def _build_result_output(result: TaskResult, json_mode: bool, retry_count: int = 0) -> str:
     """Format a TaskResult for terminal output or JSON consumption."""
     if json_mode:
         payload: dict[str, Any] = {
@@ -28,10 +29,13 @@ def _build_result_output(result: TaskResult, json_mode: bool) -> str:
             "dry_run": result.dry_run,
             "exit_code": result.exit_code,
         }
+        if retry_count > 0:
+            payload["retry_count"] = retry_count
         return json.dumps(payload, indent=2, default=str)
     prefix = "[DRY RUN] " if result.dry_run else ""
     status = "OK" if result.ok else "FAILED"
-    return f"{prefix}{status}: {result.summary}"
+    retry_suffix = f" (after {retry_count} retries)" if retry_count > 0 else ""
+    return f"{prefix}{status}{retry_suffix}: {result.summary}"
 
 
 @click.group()
@@ -87,7 +91,7 @@ def list_tasks(ctx: click.Context) -> None:
 @cli.command()
 @click.argument("task_name")
 @click.option("--dry-run", is_flag=True, help="Preview what the task would do without side effects.")
-@click.option("--force", is_flag=True, help="Skip 'already ran today' guard.")
+@click.option("--force", is_flag=True, help="Skip 'already ran today' guard and lock acquisition.")
 @click.pass_context
 def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
     """Execute a task."""
@@ -120,11 +124,71 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
                 state.close()
                 ctx.exit(0)
 
+    # --- Lock acquisition ---
+    lock: LockFile | None = None
+    if not force:
+        lock = LockFile(task_name=task_name)
+        if lock.is_locked():
+            pid = lock._read_pid()
+            # Stale lock: clean up and try to acquire
+            lock.clean_stale()
+            if not lock.acquire():
+                if pid is not None:
+                    msg = f"Task '{task_name}' is already running (PID {pid})"
+                else:
+                    msg = f"Task '{task_name}' is already running"
+                if json_mode:
+                    click.echo(json.dumps({"error": msg, "task": task_name}))
+                else:
+                    click.echo(msg)
+                state.close()
+                ctx.exit(1)
+        else:
+            if not lock.acquire():
+                if json_mode:
+                    click.echo(json.dumps({"error": f"Cannot acquire lock for '{task_name}'", "task": task_name}))
+                else:
+                    click.echo(f"Cannot acquire lock for '{task_name}'")
+                state.close()
+                ctx.exit(1)
+    # --- Execute task (with optional retry) ---
+    max_retries = int(task_config.get("retry", 0))
+    backoff_base = float(task_config.get("backoff_base", 2.0))
+    retry_count = 0
+
     try:
         if dry_run:
             result = task.dry_run(task_config)
+        elif max_retries > 0:
+            # Track retry attempts externally so we can report the count.
+            attempt_counter = [0]
+
+            def _run_and_track() -> TaskResult:
+                res = task.run(task_config)
+                if res.ok:
+                    return res
+                # Convert a failed TaskResult into an exception so retry() can catch it.
+                attempt_counter[0] += 1
+                raise TaskExecutionError(res)
+
+            class TaskExecutionError(Exception):
+                """Wraps a failed TaskResult for retry logic."""
+                def __init__(self, result: TaskResult) -> None:
+                    self.result = result
+                    super().__init__(result.summary)
+
+            try:
+                result = retry(
+                    _run_and_track,
+                    max_retries=max_retries,
+                    backoff_base=backoff_base,
+                )
+            except TaskExecutionError as exc:
+                result = exc.result
+            retry_count = attempt_counter[0]
         else:
             result = task.run(task_config)
+
     except Exception as exc:
         result = TaskResult(ok=False, summary=f"Task raised unexpected error: {exc}")
 
@@ -138,8 +202,12 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
     )
     state.close()
 
+    # Release lock.
+    if lock is not None:
+        lock.release()
+
     # Output.
-    output = _build_result_output(result, json_mode)
+    output = _build_result_output(result, json_mode, retry_count=retry_count)
     if json_mode:
         click.echo(output, err=True)
     else:

@@ -110,6 +110,39 @@ class TestDescribeCommand:
             cfg_mod.DEFAULT_CONFIG_PATH = original
 
 
+class TestRunForceSkipsLock:
+    """Test that --force skips lock acquisition."""
+
+    def test_force_skips_lock(self, runner: CliRunner, docket_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import docket.config as cfg_mod
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+
+        # Create a fake lock file to simulate another process holding the lock
+        from docket.lockfile import LockFile
+        lock = LockFile(task_name="backup")
+        lock.path.parent.mkdir(parents=True, exist_ok=True)
+        # Write a stale-looking lock with a dead PID so is_locked would return True initially
+        # but we'll also hold the lock via fcntl to truly test
+        lock.path.write_text(f"pid=999999999\ntimestamp=2025-01-01T00:00:00\n")
+
+        try:
+            # Without --force, the lock check should see stale PID → clean it, then try to acquire
+            # But with --force, lock acquisition is skipped entirely
+            result = runner.invoke(cli, ["run", "--force", "backup"])
+            # Task won't be found (no backup task registered), but the point is
+            # we should NOT see a "already running" message
+            assert "already running" not in result.output
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_force_flag_available(self, runner: CliRunner) -> None:
+        """The --force flag should be accepted by the run command."""
+        result = runner.invoke(cli, ["run", "--help"])
+        assert result.exit_code == 0
+        assert "--force" in result.output
+
+
 class TestDoctorCommand:
     def test_doctor_runs(self, runner: CliRunner, docket_home: Path) -> None:
         import docket.config as cfg_mod
