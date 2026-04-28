@@ -79,12 +79,15 @@ class TestLockFileConcurrent:
 
         # Start a child process that holds the lock for a few seconds
         child_code = f"""
-import fcntl, os, time, sys
-fd = os.open('{lock_path}', os.O_RDWR | os.O_CREAT, 0o644)
-fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+import time
+from pathlib import Path
+from docket.lockfile import LockFile
+
+lock = LockFile(path=Path(r'{lock_path}'))
+if not lock.acquire():
+    raise SystemExit(2)
 time.sleep(5)
-fcntl.flock(fd, fcntl.LOCK_UN)
-os.close(fd)
+lock.release()
 """
         proc = subprocess.Popen(
             [sys.executable, "-c", child_code],

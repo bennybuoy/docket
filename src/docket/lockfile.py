@@ -1,26 +1,33 @@
-"""Lock file management — prevents concurrent task execution using fcntl."""
+"""Lock file management to prevent concurrent task execution."""
 
 from __future__ import annotations
 
-import fcntl
 import logging
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import BinaryIO, Optional
+
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+else:
+    import fcntl
 
 logger = logging.getLogger("docket")
+WINDOWS_LOCK_OFFSET = 2**31 - 1
 
 
 class LockFile:
-    """Manage a per-task lock file using fcntl for non-blocking locks.
+    """Manage a per-task non-blocking lock file.
 
-    The lock file stores the PID and timestamp for debugging.  Locks are
-    automatically released when the file descriptor is closed (process exit).
+    The lock file stores the PID and timestamp for debugging. Locks are
+    automatically released when the file handle is closed or the process exits.
 
     Args:
-        path: Path to the lock file.  Defaults to ``~/.docket/locks/<task_name>.lock``
-             if only a task_name is provided.
+        path: Path to the lock file. Defaults to ``~/.docket/locks/<task_name>.lock``
+            if only a task_name is provided.
     """
 
     def __init__(self, path: str | Path | None = None, *, task_name: str | None = None) -> None:
@@ -31,6 +38,7 @@ class LockFile:
         else:
             raise ValueError("Either path or task_name must be provided")
         self._fd: Optional[int] = None
+        self._file: BinaryIO | None = None
         self._locked = False
 
     @property
@@ -39,12 +47,29 @@ class LockFile:
         return self._path
 
     def acquire(self) -> bool:
-        """Try to acquire the lock non-blocking.
-
-        Returns:
-            True if the lock was acquired, False if already held by another process.
-        """
+        """Try to acquire the lock non-blocking."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            if not self._acquire_windows():
+                return False
+        elif not self._acquire_unix():
+            return False
+
+        now = datetime.now(timezone.utc).isoformat()
+        content = f"pid={os.getpid()}\ntimestamp={now}\n"
+        try:
+            assert self._fd is not None
+            os.lseek(self._fd, 0, os.SEEK_SET)
+            os.ftruncate(self._fd, 0)
+            os.write(self._fd, content.encode())
+        except OSError:
+            pass
+
+        self._locked = True
+        logger.debug("Lock acquired: %s", self._path)
+        return True
+
+    def _acquire_unix(self) -> bool:
         try:
             fd = os.open(str(self._path), os.O_RDWR | os.O_CREAT, 0o644)
         except OSError as exc:
@@ -57,30 +82,43 @@ class LockFile:
             os.close(fd)
             return False
 
-        # Write PID + timestamp for debugging
-        now = datetime.now(timezone.utc).isoformat()
-        content = f"pid={os.getpid()}\ntimestamp={now}\n"
-        try:
-            os.ftruncate(fd, 0)
-            os.write(fd, content.encode())
-        except OSError:
-            # Best-effort; lock is still held even if write fails
-            pass
-
         self._fd = fd
-        self._locked = True
-        logger.debug("Lock acquired: %s", self._path)
+        return True
+
+    def _acquire_windows(self) -> bool:
+        try:
+            file_obj = open(self._path, "a+b")
+        except OSError as exc:
+            logger.warning("Cannot open lock file %s: %s", self._path, exc)
+            return False
+
+        try:
+            file_obj.seek(WINDOWS_LOCK_OFFSET)
+            msvcrt.locking(file_obj.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            file_obj.close()
+            return False
+
+        self._file = file_obj
+        self._fd = file_obj.fileno()
         return True
 
     def release(self) -> None:
         """Release the lock and close the file descriptor."""
         if self._fd is not None:
             try:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-                os.close(self._fd)
+                if sys.platform == "win32":
+                    assert self._file is not None
+                    self._file.seek(WINDOWS_LOCK_OFFSET)
+                    msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
+                    self._file.close()
+                else:
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+                    os.close(self._fd)
             except OSError:
                 pass
             self._fd = None
+            self._file = None
             self._locked = False
             logger.debug("Lock released: %s", self._path)
 
@@ -96,12 +134,7 @@ class LockFile:
         return None
 
     def is_locked(self) -> bool:
-        """Check whether a live lock exists for this task.
-
-        Returns True if the lock file exists *and* the PID recorded in it is
-        still running.  Returns False if no lock file exists or the PID is
-        stale (process no longer running).
-        """
+        """Check whether a live lock exists for this task."""
         if not self._path.exists():
             return False
 
@@ -114,23 +147,20 @@ class LockFile:
     @staticmethod
     def _pid_alive(pid: int) -> bool:
         """Return True if *pid* is a running process."""
+        if sys.platform == "win32":
+            return _pid_alive_windows(pid)
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
         except PermissionError:
-            # Process exists but we can't signal it — treat as alive.
             return True
         except OSError:
             return False
         return True
 
     def clean_stale(self) -> int:
-        """Remove lock files whose recorded PID is no longer running.
-
-        Returns:
-            The number of stale lock files cleaned up.
-        """
+        """Remove lock files whose recorded PID is no longer running."""
         locks_dir = self._path.parent
         cleaned = 0
         if not locks_dir.is_dir():
@@ -161,10 +191,30 @@ class LockFile:
 
         return cleaned
 
-    def __enter__(self) -> "LockFile":
+    def __enter__(self) -> LockFile:
         if not self.acquire():
             raise RuntimeError(f"Could not acquire lock: {self._path}")
         return self
 
     def __exit__(self, *exc: object) -> None:
         self.release()
+
+
+def _pid_alive_windows(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+
+    synchronize = 0x00100000
+    process = ctypes.windll.kernel32.OpenProcess(synchronize, False, pid)
+    if not process:
+        return False
+    try:
+        exit_code = ctypes.c_ulong()
+        if not ctypes.windll.kernel32.GetExitCodeProcess(process, ctypes.byref(exit_code)):
+            return False
+        still_active = 259
+        return exit_code.value == still_active
+    finally:
+        ctypes.windll.kernel32.CloseHandle(process)

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 from click.testing import CliRunner
 
 from docket.cli import cli
+from docket.state import StateStore
 
 
 @pytest.fixture
@@ -27,6 +31,7 @@ def docket_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     config = {
         "state_dir": str(home / "state.db"),
         "tasks_dir": str(tasks_dir),
+        "logs_dir": str(home / "logs"),
         "tasks": {},
     }
     (home / "config.yaml").write_text(yaml.dump(config))
@@ -99,6 +104,549 @@ class TestStatusCommand:
             cfg_mod.DEFAULT_CONFIG_PATH = original
 
 
+class TestCapabilitiesCommand:
+    def test_capabilities_json_includes_commands_and_tasks(
+        self, runner: CliRunner, docket_home: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            result = runner.invoke(cli, ["--json", "capabilities"])
+            assert result.exit_code == 0, result.output
+            payload = json.loads(result.output)
+            assert payload["tool"] == "docket"
+            assert payload["agent_contract_version"] == 1
+            assert any(command["name"] == "new-task" for command in payload["commands"])
+            task_names = {task["name"] for task in payload["tasks"]}
+            assert "backup" in task_names
+            assert "hbackup" in task_names
+            assert "health-check" in task_names
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_capabilities_includes_configured_command_task(
+        self, runner: CliRunner, docket_home: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        config_path = docket_home / "config.yaml"
+        config = yaml.safe_load(config_path.read_text())
+        config["tasks"]["echo-json"] = {
+            "type": "command",
+            "description": "Emit JSON for agents",
+            "command": sys.executable,
+            "args": ["-c", "print('{\"count\": 2}')"],
+            "output_format": "json",
+            "inputs": {"command": "Python executable"},
+            "outputs": {"json": "Parsed JSON result"},
+        }
+        config_path.write_text(yaml.dump(config))
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["--json", "capabilities"])
+            assert result.exit_code == 0, result.output
+            payload = json.loads(result.output)
+            tasks = {task["name"]: task for task in payload["tasks"]}
+            assert tasks["echo-json"]["description"] == "Emit JSON for agents"
+            assert tasks["echo-json"]["outputs"] == {"json": "Parsed JSON result"}
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_run_configured_command_task_returns_parsed_json(
+        self, runner: CliRunner, docket_home: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        config_path = docket_home / "config.yaml"
+        config = yaml.safe_load(config_path.read_text())
+        config["tasks"]["echo-json"] = {
+            "type": "command",
+            "command": sys.executable,
+            "args": ["-c", "print('{\"count\": 2}')"],
+            "output_format": "json",
+        }
+        config_path.write_text(yaml.dump(config))
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["--json", "run", "--force", "echo-json"])
+            assert result.exit_code == 0, result.output
+            payload = json.loads(result.output)
+            assert payload["details"]["json"] == {"count": 2}
+            assert payload["task"] == "echo-json"
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_command_task_jsonl_populates_events_command(
+        self, runner: CliRunner, docket_home: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        config_path = docket_home / "config.yaml"
+        config = yaml.safe_load(config_path.read_text())
+        config["tasks"]["emit-events"] = {
+            "type": "command",
+            "command": sys.executable,
+            "args": [
+                "-c",
+                "print('{\"event\":\"start\"}'); print('{\"event\":\"done\",\"count\":2}')",
+            ],
+            "output_format": "jsonl",
+        }
+        config_path.write_text(yaml.dump(config))
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["--json", "run", "--force", "emit-events"])
+            assert result.exit_code == 0, result.output
+            run_id = json.loads(result.output)["run_id"]
+
+            events_result = runner.invoke(cli, ["--json", "events", run_id])
+            assert events_result.exit_code == 0, events_result.output
+            events = json.loads(events_result.output)
+            assert [event["event_type"] for event in events] == ["start", "done"]
+            assert events[-1]["event"] == {"event": "done", "count": 2}
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_events_follow_rejects_json_mode(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        with StateStore(docket_home / "state.db") as state:
+            run = state.start_run("backup")
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            result = runner.invoke(cli, ["--json", "events", run["run_id"], "--follow"])
+            assert result.exit_code != 0
+            assert "cannot be combined" in result.output
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_events_follow_completed_run_outputs_events(
+        self, runner: CliRunner, docket_home: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        with StateStore(docket_home / "state.db") as state:
+            run = state.record("emit-events", exit_code=0, summary="done")
+            state.add_events(run["run_id"], [{"event": "done", "count": 2}])
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            result = runner.invoke(cli, ["events", run["run_id"], "--follow"])
+            assert result.exit_code == 0
+            assert "done" in result.output
+            assert "count" in result.output
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+
+class TestNewTaskCommand:
+    def test_new_task_creates_drop_in_file(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            result = runner.invoke(
+                cli,
+                ["--json", "new-task", "fetch-invoices", "--description", "Fetch invoices"],
+            )
+            assert result.exit_code == 0, result.output
+            payload = json.loads(result.output)
+            task_path = Path(payload["path"])
+            assert task_path.exists()
+            assert "class FetchInvoicesTask" in task_path.read_text()
+
+            list_result = runner.invoke(cli, ["--json", "capabilities"])
+            tasks = {task["name"] for task in json.loads(list_result.output)["tasks"]}
+            assert "fetch-invoices" in tasks
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_new_task_rejects_bad_name(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            result = runner.invoke(cli, ["new-task", "Bad_Name"])
+            assert result.exit_code != 0
+            assert "Task name" in result.output
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_invalid_config_returns_click_error(
+        self, runner: CliRunner, docket_home: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        config_path = docket_home / "config.yaml"
+        config_path.write_text(yaml.dump({"tasks": {"backup": {"tool": "tar"}}}))
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["list"])
+            assert result.exit_code != 0
+            assert "tool" in result.output
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_status_by_run_id_json(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        config_path = docket_home / "config.yaml"
+        state_path = docket_home / "state.db"
+        with StateStore(state_path) as state:
+            run = state.record("backup", exit_code=0, summary="ok")
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["--json", "status", "--run-id", run["run_id"]])
+            assert result.exit_code == 0
+            payload = json.loads(result.output)
+            assert payload["run_id"] == run["run_id"]
+            assert payload["status"] == "succeeded"
+            assert payload["task_name"] == "backup"
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+
+class TestTaskSchemaValidation:
+    def test_run_rejects_config_that_does_not_match_task_schema(
+        self, runner: CliRunner, docket_home: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        task_file = docket_home / "tasks" / "vitals.py"
+        task_file.write_text(
+            """
+from docket.task import BaseTask, TaskResult
+
+
+class VitalsTask(BaseTask):
+    name = "vitals"
+    description = "Vitals"
+    schema = {
+        "time_of_day": {
+            "type": "string",
+            "required": True,
+            "enum": ["morning", "midday", "evening"],
+        }
+    }
+
+    def run(self, config):
+        return TaskResult(ok=True, summary="ok")
+
+    def dry_run(self, config):
+        return TaskResult(ok=True, summary="ok", dry_run=True)
+""",
+            encoding="utf-8",
+        )
+        config_path = docket_home / "config.yaml"
+        config = yaml.safe_load(config_path.read_text())
+        config["tasks"]["vitals"] = {"time_of_day": "night"}
+        config_path.write_text(yaml.dump(config))
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["run", "vitals"])
+            assert result.exit_code != 0
+            assert "time_of_day" in result.output
+            assert "must be one of" in result.output
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+
+class TestRunsCommand:
+    def test_runs_lists_history_json(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        config_path = docket_home / "config.yaml"
+        state_path = docket_home / "state.db"
+        with StateStore(state_path) as state:
+            first = state.record("backup", exit_code=0, summary="first")
+            second = state.record("health-check", exit_code=1, summary="second")
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["--json", "runs"])
+            assert result.exit_code == 0
+            payload = json.loads(result.output)
+            run_ids = {item["run_id"] for item in payload}
+            assert {first["run_id"], second["run_id"]} <= run_ids
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+
+class TestWaitCommand:
+    def test_wait_completed_run_json(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        config_path = docket_home / "config.yaml"
+        state_path = docket_home / "state.db"
+        with StateStore(state_path) as state:
+            run = state.record("backup", exit_code=0, summary="ok")
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["--json", "wait", run["run_id"], "--timeout", "0"])
+            assert result.exit_code == 0
+            payload = json.loads(result.output)
+            assert payload["run_id"] == run["run_id"]
+            assert payload["status"] == "succeeded"
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_wait_running_run_timeout_json(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        config_path = docket_home / "config.yaml"
+        state_path = docket_home / "state.db"
+        with StateStore(state_path) as state:
+            run = state.start_run("backup")
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(
+                cli,
+                ["--json", "wait", run["run_id"], "--timeout", "0", "--poll-interval", "0.1"],
+            )
+            assert result.exit_code == 1
+            payload = json.loads(result.output)
+            assert payload["status"] == "wait_timeout"
+            assert payload["last_seen_status"] == "running"
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_wait_missing_run_json(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            result = runner.invoke(cli, ["--json", "wait", "missing", "--timeout", "0"])
+            assert result.exit_code == 1
+            assert json.loads(result.output)["status"] == "not_found"
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+
+class TestRunAsync:
+    def test_run_async_returns_receipt_json(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        proc = MagicMock()
+        proc.pid = 12345
+        try:
+            with patch("docket.cli._spawn_async_run", return_value=proc) as spawn:
+                result = runner.invoke(
+                    cli,
+                    ["--json", "run", "--async", "--force", "health-check"],
+                )
+
+            assert result.exit_code == 0, result.output
+            payload = json.loads(result.output)
+            assert payload["status"] == "running"
+            assert payload["pid"] == 12345
+            assert payload["run_id"]
+            assert payload["log_path"].endswith(f"{payload['run_id']}.log")
+            assert payload["next_check_after_seconds"] == 5
+            spawn.assert_called_once()
+            assert spawn.call_args.kwargs["log_path"].name == f"{payload['run_id']}.log"
+
+            with StateStore(docket_home / "state.db") as state:
+                run = state.get_run(payload["run_id"])
+                assert run is not None
+                assert run["status"] == "running"
+                assert run["details"]["pid"] == 12345
+                assert run["details"]["log_path"] == payload["log_path"]
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_runs_filters_by_task(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        config_path = docket_home / "config.yaml"
+        state_path = docket_home / "state.db"
+        with StateStore(state_path) as state:
+            backup = state.record("backup", exit_code=0, summary="first")
+            state.record("health-check", exit_code=0, summary="second")
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["--json", "runs", "backup"])
+            assert result.exit_code == 0
+            payload = json.loads(result.output)
+            assert [item["run_id"] for item in payload] == [backup["run_id"]]
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+
+class TestLogsCommand:
+    def test_logs_outputs_captured_content(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        log_path = docket_home / "logs" / "run.log"
+        log_path.parent.mkdir()
+        log_path.write_text("one\ntwo\nthree\n")
+        with StateStore(docket_home / "state.db") as state:
+            run = state.start_run("backup", details={"log_path": str(log_path)})
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            result = runner.invoke(cli, ["logs", run["run_id"], "--tail", "2"])
+            assert result.exit_code == 0
+            assert result.output == "two\nthree\n"
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_logs_json_missing_log(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        with StateStore(docket_home / "state.db") as state:
+            run = state.start_run("backup")
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            result = runner.invoke(cli, ["--json", "logs", run["run_id"]])
+            assert result.exit_code == 1
+            assert json.loads(result.output)["status"] == "no_log"
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_logs_follow_rejects_json_mode(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        log_path = docket_home / "logs" / "run.log"
+        log_path.parent.mkdir()
+        log_path.write_text("one\n")
+        with StateStore(docket_home / "state.db") as state:
+            run = state.start_run("backup", details={"log_path": str(log_path)})
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            result = runner.invoke(cli, ["--json", "logs", run["run_id"], "--follow"])
+            assert result.exit_code != 0
+            assert "cannot be combined" in result.output
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_logs_follow_completed_run_outputs_content(
+        self, runner: CliRunner, docket_home: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        log_path = docket_home / "logs" / "run.log"
+        log_path.parent.mkdir()
+        log_path.write_text("one\ntwo\n")
+        with StateStore(docket_home / "state.db") as state:
+            run = state.record(
+                "backup",
+                exit_code=0,
+                summary="done",
+                details={"log_path": str(log_path)},
+            )
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            result = runner.invoke(cli, ["logs", run["run_id"], "--follow"])
+            assert result.exit_code == 0
+            assert result.output == "one\ntwo\n"
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+
+class TestCancelCommand:
+    def test_cancel_running_run_json(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        with StateStore(docket_home / "state.db") as state:
+            run = state.start_run("backup", details={"pid": 12345})
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            with (
+                patch("docket.cli._terminate_pid", return_value={"method": "test"}) as terminate,
+                patch("docket.cli._wait_for_pid_exit", return_value=True) as wait_for_exit,
+            ):
+                result = runner.invoke(cli, ["--json", "cancel", run["run_id"]])
+            assert result.exit_code == 0
+            terminate.assert_called_once_with(12345)
+            wait_for_exit.assert_called_once_with(12345)
+            payload = json.loads(result.output)
+            assert payload["status"] == "cancelled"
+            assert payload["exit_code"] == 130
+            assert payload["details"]["pid"] == 12345
+            assert payload["details"]["cancelled"] is True
+            assert payload["details"]["termination"] == {"method": "test"}
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_cancel_running_run_reports_still_running(
+        self, runner: CliRunner, docket_home: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        with StateStore(docket_home / "state.db") as state:
+            run = state.start_run("backup", details={"pid": 12345})
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            with (
+                patch("docket.cli._terminate_pid", return_value={"method": "test"}),
+                patch("docket.cli._wait_for_pid_exit", return_value=False),
+            ):
+                result = runner.invoke(cli, ["--json", "cancel", run["run_id"]])
+            assert result.exit_code == 0
+            payload = json.loads(result.output)
+            assert payload["status"] == "cancel_requested"
+            assert payload["cancelled"] is False
+            assert payload["details"]["cancel_requested"] is True
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_cancel_completed_run_is_noop(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        with StateStore(docket_home / "state.db") as state:
+            run = state.record("backup", exit_code=0, summary="done")
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            result = runner.invoke(cli, ["--json", "cancel", run["run_id"]])
+            assert result.exit_code == 0
+            payload = json.loads(result.output)
+            assert payload["status"] == "succeeded"
+            assert payload["cancelled"] is False
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+
 class TestDescribeCommand:
     def test_describe_unknown_task(self, runner: CliRunner, docket_home: Path) -> None:
         import docket.config as cfg_mod
@@ -108,6 +656,43 @@ class TestDescribeCommand:
         try:
             result = runner.invoke(cli, ["describe", "no-such-task"])
             assert result.exit_code != 0
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_describe_json_includes_agent_metadata(
+        self, runner: CliRunner, docket_home: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            result = runner.invoke(cli, ["--json", "describe", "backup"])
+            assert result.exit_code == 0, result.output
+            payload = json.loads(result.output)
+            assert payload["name"] == "backup"
+            assert "source" in payload["inputs"]
+            assert payload["network"] is True
+            assert payload["destructive"] is False
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_describe_hbackup_json_includes_agent_metadata(
+        self, runner: CliRunner, docket_home: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = docket_home / "config.yaml"
+        try:
+            result = runner.invoke(cli, ["--json", "describe", "hbackup"])
+            assert result.exit_code == 0, result.output
+            payload = json.loads(result.output)
+            assert payload["name"] == "hbackup"
+            assert "action" in payload["inputs"]
+            assert "archive_path" in payload["outputs"]
+            assert payload["network"] is True
+            assert payload["destructive"] is False
         finally:
             cfg_mod.DEFAULT_CONFIG_PATH = original
 

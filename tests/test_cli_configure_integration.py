@@ -32,7 +32,7 @@ def _make_editor_script(tmp_path: Path, content_to_write: str) -> Path:
     script_lines = [
         "#!/usr/bin/env python3",
         "import sys, shutil",
-        f"shutil.copy('{content_file}', sys.argv[1])",
+        f"shutil.copy({str(content_file)!r}, sys.argv[1])",
     ]
     script.write_text("\n".join(script_lines) + "\n")
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
@@ -248,7 +248,7 @@ class TestConfigureUsesEditorEnvVar:
         custom_editor.write_text(
             "#!/usr/bin/env python3\n"
             "import sys, pathlib\n"
-            f"pathlib.Path('{marker_path}').write_text('called')\n"
+            f"pathlib.Path({str(marker_path)!r}).write_text('called')\n"
             "sys.exit(0)\n"
         )
         custom_editor.chmod(custom_editor.stat().st_mode | stat.S_IEXEC)

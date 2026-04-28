@@ -51,6 +51,7 @@ def sample_config() -> dict[str, Any]:
     return {
         "state_dir": "/tmp/docket-test-state.db",
         "tasks_dir": "/tmp/docket-test-tasks",
+        "logs_dir": "/tmp/docket-test-logs",
         "tasks": {
             "backup": {
                 "source": "/data/backup",

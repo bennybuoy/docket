@@ -5,7 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import shlex
+import signal
 import subprocess
+import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +19,13 @@ import click
 import yaml
 
 from docket import __version__
-from docket.config import DEFAULT_CONFIG_PATH, get_task_config, load_config
+from docket.config import DEFAULT_CONFIG_PATH, ConfigError, get_task_config, load_config
 from docket.hooks import Hooks
 from docket.lockfile import LockFile
 from docket.logging import setup_logging
 from docket.registry import Registry, RegistryError
 from docket.retry import retry
+from docket.schema import SchemaError, validate_task_schema
 from docket.state import StateError, StateStore
 from docket.systemd import (
     cron_to_systemd,
@@ -30,6 +37,410 @@ from docket.systemd import (
 from docket.task import TaskResult
 
 logger = logging.getLogger("docket.cli")
+TASK_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+
+
+COMMAND_CAPABILITIES = [
+    {
+        "name": "list",
+        "summary": "List discovered tasks and latest task state.",
+        "agent_use": "Discover personalized tasks available in this Docket installation.",
+        "json": True,
+    },
+    {
+        "name": "capabilities",
+        "summary": "Return agent-facing command and task metadata.",
+        "agent_use": "Bootstrap an agent without prior Docket knowledge.",
+        "json": True,
+    },
+    {
+        "name": "new-task",
+        "summary": "Scaffold a drop-in task file.",
+        "agent_use": "Create a personalized scripted task for later runs.",
+        "json": True,
+    },
+    {
+        "name": "describe <task>",
+        "summary": "Show task config, inputs, outputs, and safety metadata.",
+        "agent_use": "Understand what a task needs before running it.",
+        "json": True,
+    },
+    {
+        "name": "run <task>",
+        "summary": "Run a task synchronously.",
+        "agent_use": "Execute deterministic work and receive a structured result.",
+        "json": True,
+    },
+    {
+        "name": "run <task> --dry-run",
+        "summary": "Preview a task without side effects.",
+        "agent_use": "Check expected behavior before real execution.",
+        "json": True,
+    },
+    {
+        "name": "run <task> --async",
+        "summary": "Start a task in the background and return a run receipt.",
+        "agent_use": "Launch long-running work and poll, wait, cancel, or read logs later.",
+        "json": True,
+    },
+    {
+        "name": "status --run-id <id>",
+        "summary": "Inspect one historical run.",
+        "agent_use": "Check whether a specific run has finished.",
+        "json": True,
+    },
+    {
+        "name": "runs [task]",
+        "summary": "List recent run history.",
+        "agent_use": "Learn previous outcomes and durations.",
+        "json": True,
+    },
+    {
+        "name": "wait <run_id>",
+        "summary": "Block until a run reaches a terminal status.",
+        "agent_use": "Wait intentionally instead of guessing sleep durations.",
+        "json": True,
+    },
+    {
+        "name": "logs <run_id> [--follow]",
+        "summary": "Read captured async output.",
+        "agent_use": "Debug long-running or failed async work.",
+        "json": True,
+    },
+    {
+        "name": "events <run_id>",
+        "summary": "Read structured JSONL events recorded for a run.",
+        "agent_use": "Inspect machine-readable progress or result events.",
+        "json": True,
+    },
+    {
+        "name": "cancel <run_id>",
+        "summary": "Cancel a running async task.",
+        "agent_use": "Stop work that is no longer needed or appears unsafe.",
+        "json": True,
+    },
+]
+
+
+def _load_config() -> dict[str, Any]:
+    try:
+        return load_config()
+    except ConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _editor_command(editor: str, config_path: Path) -> list[str]:
+    """Build a portable editor command for configure."""
+    if editor in {"true", "false"}:
+        exit_code = "0" if editor == "true" else "1"
+        return [sys.executable, "-c", f"import sys; sys.exit({exit_code})", str(config_path)]
+
+    parts = shlex.split(editor, posix=os.name != "nt")
+    if not parts:
+        raise click.ClickException("EDITOR is empty")
+
+    executable = Path(parts[0])
+    if os.name == "nt" and executable.suffix.lower() == ".py":
+        return [sys.executable, *parts, str(config_path)]
+
+    return [*parts, str(config_path)]
+
+
+def _config_path_for_child() -> str:
+    return str(Path(os.environ.get("DOCKET_CONFIG", DEFAULT_CONFIG_PATH)))
+
+
+def _spawn_async_run(
+    task_name: str,
+    *,
+    run_id: str,
+    dry_run: bool,
+    force: bool,
+    log_path: Path,
+) -> subprocess.Popen[bytes]:
+    cmd = [
+        sys.executable,
+        "-m",
+        "docket.cli",
+        "--json",
+        "run",
+        "--run-id",
+        run_id,
+        "--skip-daily-guard",
+    ]
+    if dry_run:
+        cmd.append("--dry-run")
+    if force:
+        cmd.append("--force")
+    cmd.append(task_name)
+
+    env = os.environ.copy()
+    env["DOCKET_CONFIG"] = _config_path_for_child()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_file = open(log_path, "ab")
+    try:
+        kwargs: dict[str, Any] = {
+            "env": env,
+            "stdout": log_file,
+            "stderr": subprocess.STDOUT,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        return subprocess.Popen(cmd, **kwargs)
+    finally:
+        log_file.close()
+
+
+def _log_path(config: dict[str, Any], run_id: str) -> Path:
+    return Path(config["logs_dir"]) / f"{run_id}.log"
+
+
+def _poll_recommendation(duration_stats: dict[str, Any]) -> dict[str, Any]:
+    if duration_stats.get("sample_size", 0) <= 0:
+        return {"next_check_after_seconds": 5}
+    median = float(duration_stats.get("median_seconds", 5))
+    p90 = float(duration_stats.get("p90_seconds", median))
+    return {
+        "next_check_after_seconds": max(1, min(int(median / 4), 300)),
+        "estimated_duration_seconds": median,
+        "p90_duration_seconds": p90,
+    }
+
+
+def _tail_lines(text: str, count: int | None) -> str:
+    if count is None:
+        return text
+    if count <= 0:
+        return ""
+    lines = text.splitlines(keepends=True)
+    return "".join(lines[-count:])
+
+
+def _follow_log(
+    log_path: Path,
+    run_id: str,
+    state_path: str,
+    poll_interval: float,
+    start_position: int = 0,
+) -> None:
+    terminal_statuses = {"succeeded", "failed", "timed_out", "cancelled", "skipped"}
+    position = start_position
+    while True:
+        if log_path.exists():
+            with log_path.open("r", errors="replace") as handle:
+                handle.seek(position)
+                chunk = handle.read()
+                position = handle.tell()
+            if chunk:
+                click.echo(chunk, nl=False)
+
+        with StateStore(state_path) as state:
+            rec = state.get_run(run_id)
+        if rec is None or rec["status"] in terminal_statuses:
+            if log_path.exists():
+                with log_path.open("r", errors="replace") as handle:
+                    handle.seek(position)
+                    chunk = handle.read()
+                if chunk:
+                    click.echo(chunk, nl=False)
+            return
+
+        time.sleep(max(poll_interval, 0.1))
+
+
+def _print_event_records(records: list[dict[str, Any]]) -> int:
+    last_index = 0
+    for record in records:
+        event_type = record["event_type"] or "event"
+        click.echo(
+            f"  #{record['event_index']} {record['timestamp']} "
+            f"{event_type}: {json.dumps(record['event'], default=str)}"
+        )
+        last_index = max(last_index, int(record["event_index"]))
+    return last_index
+
+
+def _follow_events(
+    run_id: str,
+    state_path: str,
+    last_seen_index: int,
+    poll_interval: float,
+) -> None:
+    terminal_statuses = {"succeeded", "failed", "timed_out", "cancelled", "skipped"}
+    while True:
+        with StateStore(state_path) as state:
+            rec = state.get_run(run_id)
+            records = state.list_events(run_id, limit=5000)
+
+        new_records = [
+            record for record in records if int(record["event_index"]) > last_seen_index
+        ]
+        if new_records:
+            last_seen_index = _print_event_records(new_records)
+
+        if rec is None or rec["status"] in terminal_statuses:
+            return
+
+        time.sleep(max(poll_interval, 0.1))
+
+
+def _record_result_events(
+    state: StateStore,
+    run_record: dict[str, Any],
+    result: TaskResult,
+) -> None:
+    events = result.details.get("events")
+    if isinstance(events, list) and all(isinstance(event, dict) for event in events):
+        state.add_events(run_record["run_id"], events, replace=True)
+
+
+def _set_run_env(
+    *,
+    run_id: str | None,
+    task_name: str,
+    state_path: str,
+) -> dict[str, str | None]:
+    previous = {
+        "DOCKET_RUN_ID": os.environ.get("DOCKET_RUN_ID"),
+        "DOCKET_TASK_NAME": os.environ.get("DOCKET_TASK_NAME"),
+        "DOCKET_STATE_PATH": os.environ.get("DOCKET_STATE_PATH"),
+    }
+    if run_id:
+        os.environ["DOCKET_RUN_ID"] = run_id
+        os.environ["DOCKET_TASK_NAME"] = task_name
+        os.environ["DOCKET_STATE_PATH"] = state_path
+    return previous
+
+
+def _restore_env(previous: dict[str, str | None]) -> None:
+    for key, value in previous.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
+def _terminate_pid(pid: int) -> dict[str, Any]:
+    if os.name == "nt":
+        completed = subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode != 0:
+            os.kill(pid, signal.SIGTERM)
+        return {
+            "method": "taskkill",
+            "exit_code": completed.returncode,
+            "stdout": completed.stdout,
+            "stderr": completed.stderr,
+        }
+    try:
+        os.killpg(pid, signal.SIGTERM)
+        return {"method": "process_group", "signal": signal.SIGTERM}
+    except ProcessLookupError:
+        return {"method": "process_group", "already_exited": True}
+    except OSError:
+        os.kill(pid, signal.SIGTERM)
+        return {"method": "process", "signal": signal.SIGTERM}
+
+
+def _pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _wait_for_pid_exit(pid: int, timeout_seconds: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if not _pid_running(pid):
+            return True
+        time.sleep(0.1)
+    return not _pid_running(pid)
+
+
+def _task_metadata(
+    name: str,
+    cls: type[Any],
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "description": cls.description,
+        "inputs": getattr(cls, "inputs", {}),
+        "outputs": getattr(cls, "outputs", {}),
+        "schema": getattr(cls, "schema", {}),
+        "required_env": getattr(cls, "required_env", []),
+        "destructive": bool(getattr(cls, "destructive", False)),
+        "network": bool(getattr(cls, "network", False)),
+        "configured": config is not None,
+        "config": config or {},
+    }
+
+
+def _class_name_from_task_name(task_name: str) -> str:
+    return "".join(part.capitalize() for part in task_name.split("-")) + "Task"
+
+
+def _task_template(task_name: str, class_name: str, description: str) -> str:
+    return f'''"""Drop-in Docket task: {task_name}."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from docket.task import BaseTask, TaskResult
+
+
+class {class_name}(BaseTask):
+    name = "{task_name}"
+    description = "{description}"
+    inputs = {{
+        "output_path": "File path for the generated artifact",
+    }}
+    outputs = {{
+        "output_path": "Path written by the task",
+    }}
+    schema = {{
+        "output_path": {{"type": "string", "required": False}},
+    }}
+    required_env: list[str] = []
+    destructive = False
+    network = False
+
+    def run(self, config: dict[str, Any]) -> TaskResult:
+        default_path = "~/.docket/output/{task_name}.txt"
+        output_path = Path(config.get("output_path", default_path)).expanduser()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text("Hello from {task_name}\\n", encoding="utf-8")
+        return TaskResult(
+            ok=True,
+            summary=f"Wrote {{output_path}}",
+            details={{"output_path": str(output_path)}},
+        )
+
+    def dry_run(self, config: dict[str, Any]) -> TaskResult:
+        default_path = "~/.docket/output/{task_name}.txt"
+        output_path = Path(config.get("output_path", default_path)).expanduser()
+        return TaskResult(
+            ok=True,
+            summary=f"Would write {{output_path}}",
+            details={{"output_path": str(output_path)}},
+            dry_run=True,
+        )
+'''
 
 
 def _build_result_output(
@@ -37,17 +448,32 @@ def _build_result_output(
     json_mode: bool,
     retry_count: int = 0,
     hook_results: list[tuple[str, int, str, str]] | None = None,
+    run_record: dict[str, Any] | None = None,
+    duration_stats: dict[str, Any] | None = None,
 ) -> str:
     """Format a TaskResult for terminal output or JSON consumption."""
     if json_mode:
         payload: dict[str, Any] = {
             "ok": result.ok,
+            "status": "succeeded" if result.ok else "failed",
             "summary": result.summary,
             "details": result.details,
             "dry_run": result.dry_run,
             "exit_code": result.exit_code,
             "retry_count": retry_count,
         }
+        if run_record:
+            payload.update(
+                {
+                    "run_id": run_record["run_id"],
+                    "task": run_record["task_name"],
+                    "started_at": run_record["started_at"],
+                    "finished_at": run_record["finished_at"],
+                    "duration_seconds": run_record["duration_seconds"],
+                }
+            )
+        if duration_stats and duration_stats.get("sample_size", 0) > 0:
+            payload["typical_duration"] = duration_stats
         if hook_results:
             payload["hooks"] = [
                 {"command": cmd, "exit_code": ec, "stdout": out, "stderr": err}
@@ -57,7 +483,11 @@ def _build_result_output(
     prefix = "[DRY RUN] " if result.dry_run else ""
     status = "OK" if result.ok else "FAILED"
     retry_suffix = f" (after {retry_count} retries)" if retry_count > 0 else ""
-    return f"{prefix}{status}{retry_suffix}: {result.summary}"
+    duration_suffix = ""
+    if run_record and run_record.get("duration_seconds") is not None:
+        duration_suffix = f" [{run_record['duration_seconds']:.2f}s]"
+    run_suffix = f" (run {run_record['run_id']})" if run_record else ""
+    return f"{prefix}{status}{retry_suffix}{duration_suffix}: {result.summary}{run_suffix}"
 
 
 @click.group()
@@ -78,9 +508,9 @@ def cli(ctx: click.Context, verbose: int, json_mode: bool) -> None:
 @click.pass_context
 def list_tasks(ctx: click.Context) -> None:
     """List all available tasks and their last run status."""
-    config = load_config()
+    config = _load_config()
     json_mode = ctx.obj["json_mode"]
-    registry = Registry(tasks_dir=config.get("tasks_dir"))
+    registry = Registry(tasks_dir=config.get("tasks_dir"), task_configs=config.get("tasks"))
 
     with StateStore(config["state_dir"]) as state:
         try:
@@ -112,18 +542,129 @@ def list_tasks(ctx: click.Context) -> None:
                 click.echo(f"  {name:30s} {cls.description}{status_line}")
 
 
+@cli.command("capabilities")
+@click.pass_context
+def capabilities(ctx: click.Context) -> None:
+    """Return agent-facing command and task metadata."""
+    config = _load_config()
+    json_mode = ctx.obj["json_mode"]
+    registry = Registry(tasks_dir=config.get("tasks_dir"), task_configs=config.get("tasks"))
+    try:
+        tasks = registry.discover()
+    except RegistryError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    task_payload = [
+        _task_metadata(name, cls, get_task_config(config, name) or None)
+        for name, cls in sorted(tasks.items())
+    ]
+    payload = {
+        "tool": "docket",
+        "version": __version__,
+        "agent_contract_version": 1,
+        "config": {
+            "state_dir": config["state_dir"],
+            "tasks_dir": config["tasks_dir"],
+            "logs_dir": config["logs_dir"],
+        },
+        "commands": COMMAND_CAPABILITIES,
+        "tasks": task_payload,
+    }
+
+    if json_mode:
+        click.echo(json.dumps(payload, indent=2, default=str))
+        return
+
+    click.echo("Docket capabilities:")
+    click.echo(f"  tasks_dir: {config['tasks_dir']}")
+    click.echo(f"  logs_dir:  {config['logs_dir']}")
+    click.echo("\nCommands:")
+    for command in COMMAND_CAPABILITIES:
+        click.echo(f"  {command['name']:24s} {command['summary']}")
+    click.echo("\nTasks:")
+    if not task_payload:
+        click.echo("  No tasks available.")
+    for task in task_payload:
+        flags = []
+        if task["network"]:
+            flags.append("network")
+        if task["destructive"]:
+            flags.append("destructive")
+        suffix = f" [{', '.join(flags)}]" if flags else ""
+        click.echo(f"  {task['name']:24s} {task['description']}{suffix}")
+
+
+@cli.command("new-task")
+@click.argument("task_name")
+@click.option("--description", default=None, help="Task description for docket list/describe.")
+@click.option("--force", is_flag=True, help="Overwrite an existing drop-in task file.")
+@click.pass_context
+def new_task(ctx: click.Context, task_name: str, description: str | None, force: bool) -> None:
+    """Scaffold a personalized drop-in task."""
+    config = _load_config()
+    json_mode = ctx.obj["json_mode"]
+    if not TASK_NAME_RE.match(task_name):
+        raise click.ClickException(
+            "Task name must start with a lowercase letter and contain only lowercase "
+            "letters, digits, and hyphens."
+        )
+
+    tasks_dir = Path(config["tasks_dir"])
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    task_path = tasks_dir / f"{task_name.replace('-', '_')}.py"
+    if task_path.exists() and not force:
+        raise click.ClickException(f"Task file already exists: {task_path}")
+
+    class_name = _class_name_from_task_name(task_name)
+    task_description = description or f"Personalized task: {task_name}"
+    task_path.write_text(_task_template(task_name, class_name, task_description), encoding="utf-8")
+
+    payload = {
+        "created": True,
+        "task": task_name,
+        "class_name": class_name,
+        "path": str(task_path),
+        "next_steps": [
+            f"Edit {task_path}",
+            f"docket describe {task_name}",
+            f"docket run {task_name} --dry-run",
+        ],
+    }
+    if json_mode:
+        click.echo(json.dumps(payload, indent=2))
+    else:
+        click.echo(f"Created task '{task_name}' at {task_path}")
+        click.echo(f"Next: edit the file, then run `docket run {task_name} --dry-run`.")
+
+
 @cli.command()
 @click.argument("task_name")
 @click.option(
     "--dry-run", is_flag=True, help="Preview what the task would do without side effects."
 )
 @click.option("--force", is_flag=True, help="Skip 'already ran today' guard and lock acquisition.")
+@click.option(
+    "--async",
+    "async_mode",
+    is_flag=True,
+    help="Start the task in the background and return a run ID immediately.",
+)
+@click.option("--run-id", "existing_run_id", hidden=True)
+@click.option("--skip-daily-guard", is_flag=True, hidden=True)
 @click.pass_context
-def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
+def run(
+    ctx: click.Context,
+    task_name: str,
+    dry_run: bool,
+    force: bool,
+    async_mode: bool,
+    existing_run_id: str | None,
+    skip_daily_guard: bool,
+) -> None:
     """Execute a task."""
-    config = load_config()
+    config = _load_config()
     json_mode = ctx.obj["json_mode"]
-    registry = Registry(tasks_dir=config.get("tasks_dir"))
+    registry = Registry(tasks_dir=config.get("tasks_dir"), task_configs=config.get("tasks"))
 
     try:
         task_cls = registry.get(task_name)
@@ -132,14 +673,18 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
 
     task = task_cls()
     task_config = get_task_config(config, task_name)
+    try:
+        validate_task_schema(task_name, task_config, getattr(task_cls, "schema", {}))
+    except SchemaError as exc:
+        raise click.ClickException(str(exc)) from exc
 
     with StateStore(config["state_dir"]) as state:
+        duration_stats = state.duration_stats(task_name)
+
         # Guard: skip if task already ran successfully today unless --force.
-        if not dry_run and not force:
+        if not dry_run and not force and not skip_daily_guard:
             prev = state.get(task_name)
             if prev and prev["exit_code"] == 0 and not prev["dry_run"]:
-                from datetime import datetime, timezone
-
                 last = datetime.fromisoformat(prev["last_run"])
                 now = datetime.now(timezone.utc)
                 if last.date() == now.date():
@@ -155,6 +700,71 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
                         )
                     ctx.exit(0)
                     return
+
+        if async_mode:
+            recommendation = _poll_recommendation(duration_stats)
+            run_record = state.start_run(
+                task_name,
+                summary="Task started asynchronously",
+                details={"mode": "async", **recommendation},
+                dry_run=dry_run,
+            )
+            log_path = _log_path(config, run_record["run_id"])
+            try:
+                proc = _spawn_async_run(
+                    task_name,
+                    run_id=run_record["run_id"],
+                    dry_run=dry_run,
+                    force=force,
+                    log_path=log_path,
+                )
+            except OSError as exc:
+                state.complete_run(
+                    run_record["run_id"],
+                    exit_code=1,
+                    summary=f"Failed to start async task: {exc}",
+                    details={"error": str(exc), "mode": "async"},
+                    dry_run=dry_run,
+                    status="failed",
+                )
+                raise click.ClickException(f"Failed to start async task: {exc}") from exc
+
+            run_record = state.update_run(
+                run_record["run_id"],
+                status="running",
+                summary="Task running asynchronously",
+                details={
+                    "mode": "async",
+                    "pid": proc.pid,
+                    "log_path": str(log_path),
+                    **recommendation,
+                },
+            )
+            payload: dict[str, Any] = {
+                "ok": True,
+                "status": "running",
+                "task": task_name,
+                "run_id": run_record["run_id"],
+                "pid": proc.pid,
+                "started_at": run_record["started_at"],
+                "log_path": str(log_path),
+                "status_command": f"docket --json status --run-id {run_record['run_id']}",
+                "wait_command": f"docket --json wait {run_record['run_id']}",
+                "logs_command": f"docket logs {run_record['run_id']}",
+                **recommendation,
+            }
+            if duration_stats.get("sample_size", 0) > 0:
+                payload["typical_duration"] = duration_stats
+
+            if json_mode:
+                click.echo(json.dumps(payload, indent=2, default=str))
+            else:
+                click.echo(
+                    f"Started '{task_name}' asynchronously as run {run_record['run_id']} "
+                    f"(PID {proc.pid})."
+                )
+            ctx.exit(0)
+            return
 
         # --- Lock acquisition ---
         lock: LockFile | None = None
@@ -173,6 +783,14 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
                         click.echo(json.dumps({"error": msg, "task": task_name}))
                     else:
                         click.echo(msg)
+                    if existing_run_id:
+                        state.complete_run(
+                            existing_run_id,
+                            exit_code=1,
+                            summary=msg,
+                            details={"error": msg},
+                            status="failed",
+                        )
                     ctx.exit(1)
                     return
             else:
@@ -188,16 +806,31 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
                         )
                     else:
                         click.echo(f"Cannot acquire lock for '{task_name}'")
+                    if existing_run_id:
+                        msg = f"Cannot acquire lock for '{task_name}'"
+                        state.complete_run(
+                            existing_run_id,
+                            exit_code=1,
+                            summary=msg,
+                            details={"error": msg},
+                            status="failed",
+                        )
                     ctx.exit(1)
                     return
 
         try:
             # --- Execute task (with optional retry) ---
+            started_at = datetime.now(timezone.utc)
             max_retries = int(task_config.get("retry", 0))
             backoff_base = float(task_config.get("backoff_base", 2.0))
             retry_count = 0
             result: TaskResult | None = None
             hook_results: list[tuple[str, int, str, str]] | None = None
+            env_snapshot = _set_run_env(
+                run_id=existing_run_id,
+                task_name=task_name,
+                state_path=config["state_dir"],
+            )
 
             try:
                 if dry_run:
@@ -233,26 +866,42 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
 
             except Exception as exc:
                 result = TaskResult(ok=False, summary=f"Task raised unexpected error: {exc}")
+            finally:
+                _restore_env(env_snapshot)
 
             assert result is not None  # Guaranteed after the try/except above
+
+            # Record state.
+            if existing_run_id:
+                run_record = state.complete_run(
+                    existing_run_id,
+                    exit_code=result.exit_code,
+                    summary=result.summary,
+                    details=result.details,
+                    dry_run=result.dry_run,
+                )
+            else:
+                run_record = state.record(
+                    task_name=task_name,
+                    exit_code=result.exit_code,
+                    summary=result.summary,
+                    details=result.details,
+                    dry_run=result.dry_run,
+                    started_at=started_at,
+                )
+            _record_result_events(state, run_record, result)
 
             # --- Run notification hooks (non-blocking) ---
             try:
                 hooks = Hooks(task_config)
                 hook_type = "on_success" if result.ok else "on_failure"
-                hook_results = hooks.run_hooks(hook_type, result)
+                hook_results = hooks.run_hooks(hook_type, result, run_record)
+                hook_results.extend(hooks.run_hooks("on_complete", result, run_record))
+                notify_event = "success" if result.ok else "failure"
+                hook_results.extend(hooks.run_notifications(notify_event, result, run_record))
             except Exception:
                 logger.exception("Hook execution failed")
                 hook_results = None
-
-            # Record state.
-            state.record(
-                task_name=task_name,
-                exit_code=result.exit_code,
-                summary=result.summary,
-                details=result.details,
-                dry_run=result.dry_run,
-            )
 
             # Output.
             output = _build_result_output(
@@ -260,6 +909,8 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
                 json_mode,
                 retry_count=retry_count,
                 hook_results=hook_results if hook_results else None,
+                run_record=run_record,
+                duration_stats=duration_stats,
             )
             if json_mode:
                 click.echo(output)
@@ -274,13 +925,37 @@ def run(ctx: click.Context, task_name: str, dry_run: bool, force: bool) -> None:
 
 @cli.command()
 @click.argument("task_name", required=False)
+@click.option("--run-id", help="Show a specific historical run by ID.")
 @click.pass_context
-def status(ctx: click.Context, task_name: str | None) -> None:
+def status(ctx: click.Context, task_name: str | None, run_id: str | None) -> None:
     """Show last run status for all tasks or a specific task."""
-    config = load_config()
+    config = _load_config()
     json_mode = ctx.obj["json_mode"]
 
     with StateStore(config["state_dir"]) as state:
+        if run_id:
+            rec = state.get_run(run_id)
+            if rec is None:
+                if json_mode:
+                    click.echo(json.dumps({"run_id": run_id, "status": "not_found"}))
+                else:
+                    click.echo(f"Run '{run_id}' was not found.")
+                ctx.exit(1)
+                return
+            if json_mode:
+                click.echo(json.dumps(rec, indent=2, default=str))
+            else:
+                status_text = rec["status"].upper()
+                duration = rec.get("duration_seconds")
+                duration_text = f" in {duration:.2f}s" if duration is not None else ""
+                click.echo(
+                    f"  {rec['task_name']} {status_text}{duration_text} "
+                    f"at {rec['finished_at']}"
+                )
+                if rec["summary"]:
+                    click.echo(f"    {rec['summary']}")
+            return
+
         if task_name:
             rec = state.get(task_name)
             if rec is None:
@@ -294,7 +969,8 @@ def status(ctx: click.Context, task_name: str | None) -> None:
                 else:
                     status = "OK" if rec["exit_code"] == 0 else f"FAILED (exit {rec['exit_code']})"
                     dr = " [DRY RUN]" if rec["dry_run"] else ""
-                    click.echo(f"  {rec['task_name']}: {status}{dr} at {rec['last_run']}")
+                    run = f" run={rec['run_id']}" if rec.get("run_id") else ""
+                    click.echo(f"  {rec['task_name']}: {status}{dr} at {rec['last_run']}{run}")
                     if rec["summary"]:
                         click.echo(f"    {rec['summary']}")
         else:
@@ -307,7 +983,330 @@ def status(ctx: click.Context, task_name: str | None) -> None:
                 for rec in records:
                     status = "OK" if rec["exit_code"] == 0 else f"FAIL({rec['exit_code']})"
                     dr = " [DRY]" if rec["dry_run"] else ""
-                    click.echo(f"  {rec['task_name']:30s} {status}{dr}  {rec['last_run']}")
+                    run = f"  {rec['run_id']}" if rec.get("run_id") else ""
+                    click.echo(f"  {rec['task_name']:30s} {status}{dr}  {rec['last_run']}{run}")
+
+
+@cli.command("runs")
+@click.argument("task_name", required=False)
+@click.option("--limit", default=20, show_default=True, help="Maximum runs to show.")
+@click.pass_context
+def runs(ctx: click.Context, task_name: str | None, limit: int) -> None:
+    """List recent historical task runs."""
+    config = _load_config()
+    json_mode = ctx.obj["json_mode"]
+
+    with StateStore(config["state_dir"]) as state:
+        records = state.list_runs(task_name=task_name, limit=limit)
+
+    if json_mode:
+        click.echo(json.dumps(records, indent=2, default=str))
+        return
+
+    if not records:
+        target = f" for '{task_name}'" if task_name else ""
+        click.echo(f"No runs found{target}.")
+        return
+
+    for rec in records:
+        duration = rec.get("duration_seconds")
+        duration_text = f"{duration:.2f}s" if duration is not None else "-"
+        exit_code = "-" if rec["exit_code"] is None else str(rec["exit_code"])
+        click.echo(
+            f"  {rec['run_id']}  {rec['task_name']:30s} "
+            f"{rec['status']:10s} exit={exit_code:>2s} duration={duration_text}"
+        )
+        if rec["summary"]:
+            click.echo(f"    {rec['summary']}")
+
+
+@cli.command("wait")
+@click.argument("run_id")
+@click.option(
+    "--timeout",
+    "timeout_seconds",
+    type=float,
+    default=None,
+    help="Maximum seconds to wait before returning a timeout error.",
+)
+@click.option(
+    "--poll-interval",
+    type=float,
+    default=1.0,
+    show_default=True,
+    help="Seconds between state checks.",
+)
+@click.pass_context
+def wait_for_run(
+    ctx: click.Context,
+    run_id: str,
+    timeout_seconds: float | None,
+    poll_interval: float,
+) -> None:
+    """Wait for a historical run to finish and return its final state."""
+    config = _load_config()
+    json_mode = ctx.obj["json_mode"]
+    deadline = None if timeout_seconds is None else time.monotonic() + max(timeout_seconds, 0)
+    terminal_statuses = {"succeeded", "failed", "timed_out", "cancelled", "skipped"}
+
+    with StateStore(config["state_dir"]) as state:
+        while True:
+            rec = state.get_run(run_id)
+            if rec is None:
+                if json_mode:
+                    click.echo(json.dumps({"run_id": run_id, "status": "not_found"}))
+                else:
+                    click.echo(f"Run '{run_id}' was not found.")
+                ctx.exit(1)
+                return
+
+            if rec["status"] in terminal_statuses:
+                if json_mode:
+                    click.echo(json.dumps(rec, indent=2, default=str))
+                else:
+                    status_text = rec["status"].upper()
+                    duration = rec.get("duration_seconds")
+                    duration_text = f" in {duration:.2f}s" if duration is not None else ""
+                    click.echo(f"{rec['task_name']} {status_text}{duration_text}: {rec['summary']}")
+                ctx.exit(rec["exit_code"] if rec["exit_code"] is not None else 1)
+                return
+
+            if deadline is not None and time.monotonic() >= deadline:
+                payload = {
+                    "run_id": run_id,
+                    "task_name": rec["task_name"],
+                    "status": "wait_timeout",
+                    "last_seen_status": rec["status"],
+                }
+                if json_mode:
+                    click.echo(json.dumps(payload, indent=2, default=str))
+                else:
+                    click.echo(
+                        f"Timed out waiting for run '{run_id}' "
+                        f"(last status: {rec['status']})."
+                    )
+                ctx.exit(1)
+                return
+
+            time.sleep(max(poll_interval, 0.1))
+
+
+@cli.command("logs")
+@click.argument("run_id")
+@click.option("--tail", type=int, default=None, help="Show only the last N log lines.")
+@click.option("--follow", is_flag=True, help="Follow log output until the run finishes.")
+@click.option(
+    "--poll-interval",
+    type=float,
+    default=1.0,
+    show_default=True,
+    help="Seconds between follow checks.",
+)
+@click.pass_context
+def logs(
+    ctx: click.Context,
+    run_id: str,
+    tail: int | None,
+    follow: bool,
+    poll_interval: float,
+) -> None:
+    """Show captured stdout/stderr for an async run."""
+    config = _load_config()
+    json_mode = ctx.obj["json_mode"]
+
+    if follow and json_mode:
+        raise click.ClickException("logs --follow cannot be combined with --json")
+
+    with StateStore(config["state_dir"]) as state:
+        rec = state.get_run(run_id)
+
+    if rec is None:
+        if json_mode:
+            click.echo(json.dumps({"run_id": run_id, "status": "not_found"}))
+        else:
+            click.echo(f"Run '{run_id}' was not found.")
+        ctx.exit(1)
+        return
+
+    log_path_raw = rec["details"].get("log_path")
+    if not log_path_raw:
+        if json_mode:
+            click.echo(json.dumps({"run_id": run_id, "status": "no_log"}))
+        else:
+            click.echo(f"Run '{run_id}' has no captured log.")
+        ctx.exit(1)
+        return
+
+    log_path = Path(log_path_raw)
+    if not log_path.exists():
+        if json_mode:
+            click.echo(
+                json.dumps({"run_id": run_id, "status": "log_missing", "path": str(log_path)})
+            )
+        else:
+            click.echo(f"Log file does not exist: {log_path}")
+        ctx.exit(1)
+        return
+
+    content = _tail_lines(log_path.read_text(errors="replace"), tail)
+    if follow:
+        if content:
+            click.echo(content, nl=False)
+        _follow_log(
+            log_path,
+            run_id,
+            config["state_dir"],
+            poll_interval,
+            start_position=log_path.stat().st_size,
+        )
+        return
+
+    if json_mode:
+        click.echo(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "status": "ok",
+                    "path": str(log_path),
+                    "content": content,
+                },
+                indent=2,
+            )
+        )
+    else:
+        click.echo(content, nl=not content.endswith("\n"))
+
+
+@cli.command("events")
+@click.argument("run_id")
+@click.option("--limit", default=500, show_default=True, help="Maximum events to show.")
+@click.option("--follow", is_flag=True, help="Follow events until the run finishes.")
+@click.option(
+    "--poll-interval",
+    type=float,
+    default=1.0,
+    show_default=True,
+    help="Seconds between follow checks.",
+)
+@click.pass_context
+def events(
+    ctx: click.Context,
+    run_id: str,
+    limit: int,
+    follow: bool,
+    poll_interval: float,
+) -> None:
+    """Show structured JSONL events recorded for a run."""
+    config = _load_config()
+    json_mode = ctx.obj["json_mode"]
+    if follow and json_mode:
+        raise click.ClickException("events --follow cannot be combined with --json")
+
+    with StateStore(config["state_dir"]) as state:
+        rec = state.get_run(run_id)
+        if rec is None:
+            if json_mode:
+                click.echo(json.dumps({"run_id": run_id, "status": "not_found"}))
+            else:
+                click.echo(f"Run '{run_id}' was not found.")
+            ctx.exit(1)
+            return
+        records = state.list_events(run_id, limit=limit)
+
+    if json_mode:
+        click.echo(json.dumps(records, indent=2, default=str))
+        return
+
+    printed = _print_event_records(records)
+    if follow:
+        _follow_events(run_id, config["state_dir"], printed, poll_interval)
+        return
+
+    if not records:
+        click.echo(f"No events recorded for run '{run_id}'.")
+        return
+
+    _print_event_records(records)
+
+
+@cli.command("cancel")
+@click.argument("run_id")
+@click.pass_context
+def cancel(ctx: click.Context, run_id: str) -> None:
+    """Cancel a running async run by terminating its child process."""
+    config = _load_config()
+    json_mode = ctx.obj["json_mode"]
+
+    with StateStore(config["state_dir"]) as state:
+        rec = state.get_run(run_id)
+        if rec is None:
+            if json_mode:
+                click.echo(json.dumps({"run_id": run_id, "status": "not_found"}))
+            else:
+                click.echo(f"Run '{run_id}' was not found.")
+            ctx.exit(1)
+            return
+
+        if rec["status"] != "running":
+            if json_mode:
+                click.echo(json.dumps({**rec, "cancelled": False}, indent=2, default=str))
+            else:
+                click.echo(f"Run '{run_id}' is already {rec['status']}.")
+            ctx.exit(0)
+            return
+
+        pid = rec["details"].get("pid")
+        if not isinstance(pid, int):
+            msg = f"Run '{run_id}' does not have a cancellable PID."
+            if json_mode:
+                click.echo(
+                    json.dumps({"run_id": run_id, "status": "not_cancellable", "error": msg})
+                )
+            else:
+                click.echo(msg)
+            ctx.exit(1)
+            return
+
+        try:
+            termination = _terminate_pid(pid)
+        except OSError as exc:
+            msg = f"Failed to terminate PID {pid}: {exc}"
+            if json_mode:
+                click.echo(json.dumps({"run_id": run_id, "status": "cancel_failed", "error": msg}))
+            else:
+                click.echo(msg)
+            ctx.exit(1)
+            return
+
+        stopped = _wait_for_pid_exit(pid)
+        if stopped:
+            rec = state.complete_run(
+                run_id,
+                exit_code=130,
+                summary=f"Cancelled async run (PID {pid})",
+                details={"cancelled": True, "termination": termination},
+                status="cancelled",
+            )
+        else:
+            rec = state.update_run(
+                run_id,
+                status="cancel_requested",
+                summary=f"Cancellation requested for PID {pid}, but it is still running",
+                details={
+                    **rec["details"],
+                    "cancelled": False,
+                    "cancel_requested": True,
+                    "termination": termination,
+                },
+            )
+
+    if json_mode:
+        click.echo(json.dumps({**rec, "cancelled": stopped}, indent=2, default=str))
+    else:
+        if stopped:
+            click.echo(f"Cancelled run '{run_id}' (PID {pid}).")
+        else:
+            click.echo(f"Cancellation requested for run '{run_id}' (PID {pid}).")
 
 
 @cli.command()
@@ -315,9 +1314,9 @@ def status(ctx: click.Context, task_name: str | None) -> None:
 @click.pass_context
 def describe(ctx: click.Context, task_name: str) -> None:
     """Show a task's description and configuration."""
-    config = load_config()
+    config = _load_config()
     json_mode = ctx.obj["json_mode"]
-    registry = Registry(tasks_dir=config.get("tasks_dir"))
+    registry = Registry(tasks_dir=config.get("tasks_dir"), task_configs=config.get("tasks"))
 
     try:
         task_cls = registry.get(task_name)
@@ -329,11 +1328,7 @@ def describe(ctx: click.Context, task_name: str) -> None:
     if json_mode:
         click.echo(
             json.dumps(
-                {
-                    "name": task_cls.name,
-                    "description": task_cls.description,
-                    "config": task_config,
-                },
+                _task_metadata(task_cls.name, task_cls, task_config),
                 indent=2,
                 default=str,
             )
@@ -362,7 +1357,7 @@ def install(
     ctx: click.Context, task_name: str | None, list_only: bool, output_dir: str | None
 ) -> None:
     """Generate systemd timer + service units for scheduled tasks."""
-    config = load_config()
+    config = _load_config()
     json_mode = ctx.obj["json_mode"]
     scheduled = get_scheduled_tasks(config)
 
@@ -449,6 +1444,7 @@ def configure(ctx: click.Context) -> None:
         defaults = {
             "state_dir": str(DEFAULT_CONFIG_PATH.parent / "state.db"),
             "tasks_dir": str(DEFAULT_CONFIG_PATH.parent / "tasks"),
+            "logs_dir": str(DEFAULT_CONFIG_PATH.parent / "logs"),
             "tasks": {},
         }
         config_path.write_text(yaml.dump(defaults, default_flow_style=False, sort_keys=False))
@@ -458,20 +1454,19 @@ def configure(ctx: click.Context) -> None:
 
     while True:
         try:
-            subprocess.run([editor, str(config_path)], check=False)
+            subprocess.run(_editor_command(editor, config_path), check=False)
         except FileNotFoundError:
             raise click.ClickException(f"Editor '{editor}' not found. Set $EDITOR or install vi.")
         except OSError as exc:
             raise click.ClickException(f"Failed to launch editor: {exc}")
 
-        # Validate the edited YAML.
+        # Validate the edited YAML and Docket's shared config contract.
         try:
-            with open(config_path) as f:
-                yaml.safe_load(f)
+            load_config(config_path)
             click.echo("Configuration validated successfully.")
             break
-        except yaml.YAMLError as exc:
-            click.echo(f"Invalid YAML: {exc}", err=True)
+        except (yaml.YAMLError, ConfigError) as exc:
+            click.echo(f"Invalid configuration: {exc}", err=True)
             if not click.confirm("Re-edit to fix?", default=True):
                 raise click.ClickException("Aborted; config file may be invalid.") from None
 
@@ -480,7 +1475,7 @@ def configure(ctx: click.Context) -> None:
 @click.pass_context
 def doctor(ctx: click.Context) -> None:
     """Health check for the Docket installation itself."""
-    config = load_config()
+    config = _load_config()
     json_mode = ctx.obj["json_mode"]
     checks: list[dict[str, Any]] = []
     all_ok = True
@@ -506,7 +1501,7 @@ def doctor(ctx: click.Context) -> None:
 
     # Check tasks discovery.
     try:
-        registry = Registry(tasks_dir=config.get("tasks_dir"))
+        registry = Registry(tasks_dir=config.get("tasks_dir"), task_configs=config.get("tasks"))
         tasks = registry.discover()
         checks.append({"check": "task_discovery", "status": "ok", "tasks_found": len(tasks)})
     except RegistryError as exc:
@@ -532,3 +1527,7 @@ def doctor(ctx: click.Context) -> None:
             click.echo("\nSome checks failed. Run with --json for details.")
 
     ctx.exit(0 if all_ok else 1)
+
+
+if __name__ == "__main__":
+    cli()

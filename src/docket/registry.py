@@ -5,8 +5,10 @@ from __future__ import annotations
 import importlib
 import sys
 from pathlib import Path
+from typing import Any
 
 from docket.task import BaseTask
+from docket.tasks.command import make_command_task_class
 
 ENTRY_POINT_GROUP = "docket.tasks"
 
@@ -26,8 +28,13 @@ class Registry:
     the entry point version wins.
     """
 
-    def __init__(self, tasks_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        tasks_dir: str | Path | None = None,
+        task_configs: dict[str, Any] | None = None,
+    ) -> None:
         self._tasks_dir = Path(tasks_dir) if tasks_dir else None
+        self._task_configs = task_configs or {}
         self._cache: dict[str, type[BaseTask]] | None = None
 
     def discover(self) -> dict[str, type[BaseTask]]:
@@ -49,6 +56,11 @@ class Registry:
         # 2. Entry points (higher priority — overrides drop-in).
         for task_cls in self._scan_entry_points():
             tasks[task_cls.name] = task_cls
+
+        # 3. Config-defined command tasks.
+        for task_name, task_config in sorted(self._task_configs.items()):
+            if isinstance(task_config, dict) and task_config.get("type") == "command":
+                tasks.setdefault(task_name, make_command_task_class(task_name, task_config))
 
         self._cache = tasks
         return tasks

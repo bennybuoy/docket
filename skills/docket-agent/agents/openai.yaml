@@ -1,0 +1,3 @@
+display_name: Docket Agent
+short_description: Discover, create, run, and monitor Docket tasks.
+default_prompt: Use Docket to inspect available tasks, create or run the right task, and monitor results with run IDs and logs.

@@ -51,6 +51,12 @@ class BaseTask(abc.ABC):
 
     name: str = ""
     description: str = ""
+    inputs: dict[str, str] = {}
+    outputs: dict[str, str] = {}
+    schema: dict[str, Any] = {}
+    required_env: list[str] = []
+    destructive: bool = False
+    network: bool = False
     _skip_validation: bool = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:

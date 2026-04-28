@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
 
+import docket.notify
 from docket.hooks import Hooks
+from docket.task import TaskResult
 
 
 class TestSingleCommandHook:
@@ -72,6 +75,14 @@ class TestListOfCommands:
         # Non-blocking: later hooks still execute after a failure.
         assert "still-runs" in results[2][2]
 
+    def test_on_complete_runs(self) -> None:
+        cfg: dict[str, Any] = {"on_complete": "echo complete"}
+        hooks = Hooks(cfg)
+        results = hooks.run_hooks("on_complete")
+        assert len(results) == 1
+        assert results[0][1] == 0
+        assert "complete" in results[0][2]
+
 
 class TestTimeout:
     """Hook commands that exceed the 30s timeout."""
@@ -114,6 +125,136 @@ class TestVariableExpansion:
         cmd, ec, stdout, stderr = results[0]
         assert ec == 0
         assert "expanded_value" in stdout
+
+    def test_structured_run_env(self) -> None:
+        cfg: dict[str, Any] = {"on_complete": "echo $DOCKET_RUN_ID $DOCKET_STATUS"}
+        hooks = Hooks(cfg)
+        results = hooks.run_hooks(
+            "on_complete",
+            TaskResult(ok=True, summary="done", details={"files": 2}),
+            {
+                "run_id": "run-123",
+                "task_name": "backup",
+                "status": "succeeded",
+                "started_at": "2026-01-01T00:00:00+00:00",
+                "finished_at": "2026-01-01T00:00:02+00:00",
+                "duration_seconds": 2.0,
+                "exit_code": 0,
+                "summary": "done",
+                "details": {"files": 2},
+            },
+        )
+        assert len(results) == 1
+        assert "run-123" in results[0][2]
+        assert "succeeded" in results[0][2]
+
+
+class TestNativeNotifications:
+    """Provider-backed notifications avoid shell hook glue for common channels."""
+
+    def test_discord_notification_uses_webhook_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[dict[str, Any]] = []
+
+        class Response:
+            status = 204
+
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b""
+
+        def fake_urlopen(request: Any, timeout: float) -> Response:
+            calls.append(
+                {
+                    "url": request.full_url,
+                    "payload": json.loads(request.data.decode("utf-8")),
+                    "timeout": timeout,
+                }
+            )
+            return Response()
+
+        monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://discord.test/webhook")
+        monkeypatch.setattr(docket.notify.urllib.request, "urlopen", fake_urlopen)
+
+        cfg: dict[str, Any] = {
+            "notify": {
+                "on": ["success"],
+                "discord": {"username": "Docket"},
+            }
+        }
+        hooks = Hooks(cfg)
+        results = hooks.run_notifications(
+            "success",
+            TaskResult(ok=True, summary="done"),
+            {
+                "run_id": "run-123",
+                "task_name": "vitals-morning",
+                "status": "succeeded",
+                "summary": "done",
+                "duration_seconds": 1.25,
+            },
+        )
+
+        assert results == [("notify:discord", 204, "", "")]
+        assert calls[0]["url"] == "https://discord.test/webhook"
+        assert "vitals-morning" in calls[0]["payload"]["content"]
+        assert calls[0]["payload"]["username"] == "Docket"
+
+    def test_telegram_notification_accepts_chat_alias(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[dict[str, Any]] = []
+
+        class Response:
+            status = 200
+
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'{"ok": true}'
+
+        def fake_urlopen(request: Any, timeout: float) -> Response:
+            calls.append(
+                {
+                    "url": request.full_url,
+                    "payload": json.loads(request.data.decode("utf-8")),
+                }
+            )
+            return Response()
+
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "bot-token")
+        monkeypatch.setattr(docket.notify.urllib.request, "urlopen", fake_urlopen)
+
+        hooks = Hooks({"notify": {"on": "failure", "telegram": {"chat": "123456789"}}})
+        results = hooks.run_notifications(
+            "failure",
+            TaskResult(ok=False, summary="failed"),
+            {"task_name": "backup", "status": "failed", "summary": "failed"},
+        )
+
+        assert results[0][0] == "notify:telegram"
+        assert results[0][1] == 200
+        assert "/botbot-token/sendMessage" in calls[0]["url"]
+        assert calls[0]["payload"]["chat_id"] == "123456789"
+
+    def test_notifications_default_to_failure_only(self) -> None:
+        hooks = Hooks({"notify": {"discord": {"webhook_url": "https://example.test"}}})
+        assert hooks.run_notifications("success", TaskResult(ok=True, summary="done")) == []
+
+    def test_missing_provider_secret_is_reported(self) -> None:
+        hooks = Hooks({"notify": {"on": "success", "discord": {}}})
+        results = hooks.run_notifications("success", TaskResult(ok=True, summary="done"))
+        assert results == [("notify:discord", -2, "", "Missing Discord webhook URL")]
 
 
 class TestNoHooks:

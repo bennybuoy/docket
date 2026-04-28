@@ -23,6 +23,17 @@ class HealthCheckTask(BaseTask):
 
     name = "health-check"
     description = "Check system health: disk usage, memory, and systemd services"
+    inputs = {
+        "checks": "List of checks: disk, memory, systemd-units",
+        "disk_threshold_pct": "Fail when disk usage is at or above this percentage",
+        "memory_threshold_pct": "Fail when memory usage is at or above this percentage",
+        "systemd_units": "List of systemd units that must be active",
+    }
+    outputs = {
+        "disk": "Disk usage and threshold result",
+        "memory": "Memory usage and threshold result",
+        "systemd-units": "Systemd unit states and failures",
+    }
 
     # Map of check name → method name.
     CHECK_METHODS = {
