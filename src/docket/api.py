@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from typing import Any
 
-from click.testing import CliRunner
-
-from docket.cli import cli
+from docket import core
+from docket.core import DocketError
 
 
 class DocketAPIError(RuntimeError):
@@ -20,63 +17,49 @@ class DocketAPIError(RuntimeError):
         self.payload = payload
 
 
-def _invoke_json(args: list[str]) -> Any:
-    runner = CliRunner()
-    result = runner.invoke(cli, ["--json", *args])
-    payload: Any = None
-    if result.output.strip():
-        try:
-            payload = json.loads(result.output)
-        except json.JSONDecodeError:
-            payload = {"output": result.output}
-    if result.exit_code != 0:
-        message = result.output.strip() or str(result.exception) or "Docket command failed"
-        raise DocketAPIError(message, exit_code=result.exit_code, payload=payload)
+def _check_run_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Translate a non-zero ``exit_code`` in *payload* into a raised error."""
+    exit_code = int(payload.get("exit_code", 0) or 0)
+    if exit_code != 0:
+        message = payload.get("summary") or payload.get("error") or "Docket command failed"
+        raise DocketAPIError(message, exit_code=exit_code, payload=payload)
     return payload
 
 
+def _wrap(call):
+    try:
+        return call()
+    except DocketError as exc:
+        message = exc.message or str(exc) or "Docket command failed"
+        raise DocketAPIError(message, exit_code=exc.exit_code, payload=exc.payload) from exc
+
+
 def list_tasks() -> list[dict[str, Any]]:
-    return _invoke_json(["list"])
+    return _wrap(core.list_tasks)
 
 
 def describe_task(task_name: str) -> dict[str, Any]:
-    return _invoke_json(["describe", task_name])
+    return _wrap(lambda: core.describe_task(task_name))
 
 
 def run_task(task_name: str, *, dry_run: bool = False, force: bool = False) -> dict[str, Any]:
-    args = ["run"]
-    if dry_run:
-        args.append("--dry-run")
-    if force:
-        args.append("--force")
-    args.append(task_name)
-    return _invoke_json(args)
+    payload = _wrap(lambda: core.run_task(task_name, dry_run=dry_run, force=force))
+    return _check_run_payload(payload)
 
 
 def run_task_async(task_name: str, *, dry_run: bool = False, force: bool = False) -> dict[str, Any]:
-    args = ["run", "--async"]
-    if dry_run:
-        args.append("--dry-run")
-    if force:
-        args.append("--force")
-    args.append(task_name)
-    return _invoke_json(args)
+    payload = _wrap(
+        lambda: core.run_task(task_name, dry_run=dry_run, force=force, async_mode=True)
+    )
+    return _check_run_payload(payload)
 
 
 def task_status(task_name: str | None = None, *, run_id: str | None = None) -> Any:
-    args = ["status"]
-    if run_id:
-        args.extend(["--run-id", run_id])
-    elif task_name:
-        args.append(task_name)
-    return _invoke_json(args)
+    return _wrap(lambda: core.task_status(task_name, run_id=run_id))
 
 
 def task_runs(task_name: str | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
-    args = ["runs", "--limit", str(limit)]
-    if task_name:
-        args.append(task_name)
-    return _invoke_json(args)
+    return _wrap(lambda: core.task_runs(task_name, limit=limit))
 
 
 def wait_run(
@@ -85,40 +68,37 @@ def wait_run(
     timeout: float | None = None,
     poll_interval: float = 1.0,
 ) -> dict[str, Any]:
-    args = ["wait", "--poll-interval", str(poll_interval)]
-    if timeout is not None:
-        args.extend(["--timeout", str(timeout)])
-    args.append(run_id)
-    return _invoke_json(args)
+    return _wrap(
+        lambda: core.wait_for_run(run_id, timeout=timeout, poll_interval=poll_interval)
+    )
 
 
 def run_logs(run_id: str, *, tail: int | None = None) -> dict[str, Any]:
-    args = ["logs"]
-    if tail is not None:
-        args.extend(["--tail", str(tail)])
-    args.append(run_id)
-    return _invoke_json(args)
+    return _wrap(lambda: core.run_logs(run_id, tail=tail))
 
 
 def run_events(run_id: str, *, limit: int = 500) -> list[dict[str, Any]]:
-    return _invoke_json(["events", "--limit", str(limit), run_id])
+    return _wrap(lambda: core.run_events(run_id, limit=limit))
 
 
 def cancel_run(run_id: str) -> dict[str, Any]:
-    return _invoke_json(["cancel", run_id])
+    return _wrap(lambda: core.cancel_run(run_id))
 
 
 def capabilities() -> dict[str, Any]:
-    return _invoke_json(["capabilities"])
+    return _wrap(core.capabilities)
 
 
 def health() -> dict[str, Any]:
-    return _invoke_json(["health"])
+    return _wrap(core.health)
 
 
 def doctor(*, agent: bool = False) -> dict[str, Any]:
-    args = ["doctor"]
-    if agent:
-        args.append("--agent")
-    return _invoke_json(args)
-
+    payload = _wrap(lambda: core.doctor(agent=agent))
+    if not payload.get("ok", True):
+        raise DocketAPIError(
+            "Docket doctor checks failed",
+            exit_code=1,
+            payload=payload,
+        )
+    return payload
