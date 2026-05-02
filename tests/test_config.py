@@ -247,10 +247,25 @@ class TestValidateConfig:
             "inputs": {"api_url": "Endpoint"},
             "outputs": {"events": "JSONL events"},
             "required_env": ["API_TOKEN"],
+            "depends_on": ["prepare-data"],
             "network": True,
             "destructive": False,
         }
         validate_config(sample_config)
+
+    def test_dependency_cycle_is_rejected(self, sample_config: dict[str, Any]) -> None:
+        sample_config["tasks"]["first"] = {
+            "type": "command",
+            "command": "first",
+            "depends_on": ["second"],
+        }
+        sample_config["tasks"]["second"] = {
+            "type": "command",
+            "command": "second",
+            "depends_on": ["first"],
+        }
+        with pytest.raises(ConfigError, match="dependency cycle"):
+            validate_config(sample_config)
 
     def test_command_task_rejects_unknown_output_format(
         self, sample_config: dict[str, Any]

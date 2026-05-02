@@ -17,6 +17,7 @@ from typing import Any
 
 import click
 import yaml
+from click.testing import CliRunner
 
 from docket import __version__
 from docket.config import DEFAULT_CONFIG_PATH, ConfigError, get_task_config, load_config
@@ -558,6 +559,48 @@ def _health_payload(config: dict[str, Any]) -> dict[str, Any]:
     return {**categories, "summary": summary, "details": details}
 
 
+def _run_dependencies(
+    *,
+    task_name: str,
+    task_config: dict[str, Any],
+    dry_run: bool,
+    json_mode: bool,
+) -> tuple[bool, list[dict[str, Any]], str | None]:
+    dependencies = task_config.get("depends_on", [])
+    if not dependencies:
+        return True, [], None
+    if not isinstance(dependencies, list):
+        return False, [], "depends_on must be a list"
+
+    results: list[dict[str, Any]] = []
+    runner = CliRunner()
+    for dependency in dependencies:
+        if not isinstance(dependency, str):
+            return False, results, "depends_on must contain only task names"
+        args = ["--json", "run", "--force"]
+        if dry_run:
+            args.extend(["--dry-run"])
+        args.append(dependency)
+        result = runner.invoke(cli, args)
+        payload: dict[str, Any]
+        try:
+            loaded = json.loads(result.output) if result.output.strip() else {}
+            payload = loaded if isinstance(loaded, dict) else {"output": loaded}
+        except json.JSONDecodeError:
+            payload = {"output": result.output}
+        payload.setdefault("task", dependency)
+        payload.setdefault("exit_code", result.exit_code)
+        results.append(payload)
+
+        succeeded = result.exit_code in (0, 2) and payload.get("status") != "failed"
+        if not succeeded:
+            reason = f'predecessor "{dependency}" failed'
+            if not json_mode:
+                click.echo(f"Skipping '{task_name}': {reason}.")
+            return False, results, reason
+    return True, results, None
+
+
 def _build_result_output(
     result: TaskResult,
     json_mode: bool,
@@ -792,6 +835,41 @@ def run(
         validate_task_schema(task_name, task_config, getattr(task_cls, "schema", {}))
     except SchemaError as exc:
         raise click.ClickException(str(exc)) from exc
+
+    if not existing_run_id:
+        dependencies_ok, dependency_results, skip_reason = _run_dependencies(
+            task_name=task_name,
+            task_config=task_config,
+            dry_run=dry_run,
+            json_mode=json_mode,
+        )
+        if not dependencies_ok:
+            details = {"reason": skip_reason, "dependencies": dependency_results}
+            with StateStore(config["state_dir"]) as state:
+                run_record = state.record(
+                    task_name=task_name,
+                    exit_code=0,
+                    summary=f"Skipped: {skip_reason}",
+                    details=details,
+                    dry_run=dry_run,
+                    status="skipped",
+                )
+            payload = {
+                "ok": False,
+                "status": "skipped",
+                "task": task_name,
+                "run_id": run_record["run_id"],
+                "summary": f"Skipped: {skip_reason}",
+                "details": details,
+                "dry_run": dry_run,
+                "exit_code": 0,
+            }
+            if json_mode:
+                click.echo(json.dumps(payload, indent=2, default=str))
+            else:
+                click.echo(f"SKIPPED: {skip_reason} (run {run_record['run_id']})")
+            ctx.exit(0)
+            return
 
     with StateStore(config["state_dir"]) as state:
         duration_stats = state.duration_stats(task_name)

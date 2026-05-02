@@ -323,6 +323,83 @@ class TestHealthCommand:
             cfg_mod.DEFAULT_CONFIG_PATH = original
 
 
+class TestDependencyChaining:
+    def test_run_executes_dependencies_first(
+        self, runner: CliRunner, docket_home: Path, tmp_path: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        marker = tmp_path / "dependency-ran"
+        config_path = docket_home / "config.yaml"
+        config = yaml.safe_load(config_path.read_text())
+        config["tasks"]["prepare-data"] = {
+            "type": "command",
+            "command": sys.executable,
+            "args": ["-c", f"from pathlib import Path; Path({str(marker)!r}).write_text('ok')"],
+        }
+        config["tasks"]["process-data"] = {
+            "type": "command",
+            "command": sys.executable,
+            "args": [
+                "-c",
+                f"from pathlib import Path; raise SystemExit(0 if Path({str(marker)!r}).exists() else 1)",
+            ],
+            "depends_on": ["prepare-data"],
+        }
+        config_path.write_text(yaml.dump(config))
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["--json", "run", "--force", "process-data"])
+            assert result.exit_code == 0, result.output
+            payload = json.loads(result.output)
+            assert payload["status"] == "succeeded"
+            assert marker.exists()
+            with StateStore(docket_home / "state.db") as state:
+                assert state.get("prepare-data") is not None
+                assert state.get("process-data") is not None
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_run_skips_when_dependency_fails(
+        self, runner: CliRunner, docket_home: Path, tmp_path: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        marker = tmp_path / "should-not-exist"
+        config_path = docket_home / "config.yaml"
+        config = yaml.safe_load(config_path.read_text())
+        config["tasks"]["prepare-data"] = {
+            "type": "command",
+            "command": sys.executable,
+            "args": ["-c", "raise SystemExit(1)"],
+        }
+        config["tasks"]["process-data"] = {
+            "type": "command",
+            "command": sys.executable,
+            "args": ["-c", f"from pathlib import Path; Path({str(marker)!r}).write_text('bad')"],
+            "depends_on": ["prepare-data"],
+        }
+        config_path.write_text(yaml.dump(config))
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["--json", "run", "--force", "process-data"])
+            assert result.exit_code == 0, result.output
+            payload = json.loads(result.output)
+            assert payload["status"] == "skipped"
+            assert 'predecessor "prepare-data" failed' in payload["summary"]
+            assert not marker.exists()
+            with StateStore(docket_home / "state.db") as state:
+                rec = state.get_run(payload["run_id"])
+                assert rec is not None
+                assert rec["status"] == "skipped"
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+
 class TestNewTaskCommand:
     def test_new_task_creates_drop_in_file(self, runner: CliRunner, docket_home: Path) -> None:
         import docket.config as cfg_mod

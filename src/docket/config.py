@@ -33,6 +33,7 @@ COMMON_TASK_KEYS = {
     "inputs",
     "outputs",
     "required_env",
+    "depends_on",
     "network",
     "destructive",
 }
@@ -174,6 +175,7 @@ def validate_config(config: dict[str, Any]) -> None:
         if not isinstance(task_config, dict):
             raise ConfigError(f"Task '{task_name}' config must be a mapping")
         _validate_task_config(task_name, task_config)
+    _validate_dependency_graph(tasks)
 
 
 def _validate_task_config(task_name: str, config: dict[str, Any]) -> None:
@@ -200,6 +202,8 @@ def _validate_task_config(task_name: str, config: dict[str, Any]) -> None:
         _require_str_mapping(config, "outputs", context=context)
     if "required_env" in config:
         _require_str_list(config, "required_env", context=context)
+    if "depends_on" in config:
+        _require_str_list(config, "depends_on", context=context)
     for key in ("network", "destructive"):
         if key in config:
             _require_bool(config, key, context=context)
@@ -401,6 +405,32 @@ def _require_bool(config: dict[str, Any], key: str, *, context: str) -> None:
 
 def _is_int_code(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_dependency_graph(tasks: dict[str, Any]) -> None:
+    graph = {
+        name: cfg.get("depends_on", [])
+        for name, cfg in tasks.items()
+        if isinstance(cfg, dict) and isinstance(cfg.get("depends_on", []), list)
+    }
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(name: str, path: list[str]) -> None:
+        if name in visited:
+            return
+        if name in visiting:
+            cycle = " -> ".join([*path, name])
+            raise ConfigError(f"Task dependency cycle detected: {cycle}")
+        visiting.add(name)
+        for dep in graph.get(name, []):
+            if dep in graph:
+                visit(dep, [*path, name])
+        visiting.remove(name)
+        visited.add(name)
+
+    for task_name in graph:
+        visit(task_name, [])
 
 
 def _require_hook(value: Any, key: str, *, context: str) -> None:
