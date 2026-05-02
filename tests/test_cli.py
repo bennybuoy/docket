@@ -370,7 +370,10 @@ class TestDependencyChaining:
             "command": sys.executable,
             "args": [
                 "-c",
-                f"from pathlib import Path; raise SystemExit(0 if Path({str(marker)!r}).exists() else 1)",
+                (
+                    f"from pathlib import Path; "
+                    f"raise SystemExit(0 if Path({str(marker)!r}).exists() else 1)"
+                ),
             ],
             "depends_on": ["prepare-data"],
         }

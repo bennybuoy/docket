@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-import docket.notify
 import docket.hooks
+import docket.notify
 from docket.hooks import Hooks
 from docket.task import TaskResult
 
