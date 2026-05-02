@@ -120,6 +120,23 @@ class TestValidateConfig:
         with pytest.raises(ConfigError, match="on_success"):
             validate_config(sample_config)
 
+    def test_agent_hook_config_is_validated(self, sample_config: dict[str, Any]) -> None:
+        sample_config["tasks"]["backup"]["on_failure"] = [
+            {
+                "type": "agent",
+                "url": "https://agent.example.test/hook",
+                "message": "Failed: {summary}",
+            }
+        ]
+        validate_config(sample_config)
+
+    def test_agent_hook_requires_url(self, sample_config: dict[str, Any]) -> None:
+        sample_config["tasks"]["backup"]["on_failure"] = [
+            {"type": "agent", "message": "Failed: {summary}"}
+        ]
+        with pytest.raises(ConfigError, match="agent hook needs"):
+            validate_config(sample_config)
+
     def test_on_complete_hook_is_validated(self, sample_config: dict[str, Any]) -> None:
         sample_config["tasks"]["backup"]["on_complete"] = ["ok", 1]
         with pytest.raises(ConfigError, match="on_complete"):

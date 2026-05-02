@@ -6,6 +6,8 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from typing import Any
 
 from docket.notify import Notifier
@@ -49,15 +51,19 @@ class Hooks:
         Returns a list of ``(command, exit_code, stdout, stderr)`` tuples,
         one per hook command that was executed.
         """
-        commands = self._get_commands(hook_type)
-        if not commands:
+        hooks = self._get_hooks(hook_type)
+        if not hooks:
             return []
 
-        logger.info("Running %d %s hook(s)", len(commands), hook_type)
+        logger.info("Running %d %s hook(s)", len(hooks), hook_type)
         outcomes: list[tuple[str, int, str, str]] = []
 
-        for cmd in commands:
-            outcomes.append(self._run_one(cmd, env=_hook_env(result, run_record)))
+        env = _hook_env(result, run_record)
+        for hook in hooks:
+            if hook["type"] == "agent":
+                outcomes.append(self._run_agent(hook, result=result, run_record=run_record))
+            else:
+                outcomes.append(self._run_one(hook["command"], env=env))
 
         return outcomes
 
@@ -74,11 +80,9 @@ class Hooks:
     # Internals
     # ------------------------------------------------------------------
 
-    def _get_commands(self, hook_type: str) -> list[str]:
-        """Return the list of commands for *hook_type*, normalising single
-        string vs. list-of-strings.
-        """
-        raw: str | list[str] | None
+    def _get_hooks(self, hook_type: str) -> list[dict[str, Any]]:
+        """Return normalized hook specs for *hook_type*."""
+        raw: str | dict[str, Any] | list[Any] | None
         if hook_type == "on_success":
             raw = self._on_success
         elif hook_type == "on_failure":
@@ -92,13 +96,29 @@ class Hooks:
         if raw is None:
             return []
         if isinstance(raw, str):
-            return [raw]
+            return [{"type": "shell", "command": raw}]
+        if isinstance(raw, dict):
+            return [self._normalize_hook(raw)]
         if isinstance(raw, list):
-            return [str(c) for c in raw]
+            return [
+                self._normalize_hook(item)
+                for item in raw
+                if isinstance(item, (str, dict))
+            ]
         logger.warning(
-            "Hook value for %s must be str or list, got %s", hook_type, type(raw).__name__
+            "Hook value for %s must be str, dict, or list, got %s",
+            hook_type,
+            type(raw).__name__,
         )
         return []
+
+    @staticmethod
+    def _normalize_hook(raw: str | dict[str, Any]) -> dict[str, Any]:
+        if isinstance(raw, str):
+            return {"type": "shell", "command": raw}
+        hook = dict(raw)
+        hook.setdefault("type", "shell")
+        return hook
 
     @staticmethod
     def _run_one(
@@ -165,6 +185,36 @@ class Hooks:
 
         return (command, exit_code, stdout.strip(), stderr.strip())
 
+    @staticmethod
+    def _run_agent(
+        hook: dict[str, Any],
+        *,
+        result: Any = None,
+        run_record: dict[str, Any] | None = None,
+    ) -> tuple[str, int, str, str]:
+        url = _agent_hook_url(hook)
+        label = f"agent:{url or '(missing-url)'}"
+        if not url:
+            return (label, -2, "", "Missing agent webhook URL")
+
+        payload = _agent_payload(hook, result=result, run_record=run_record)
+        data = json.dumps(payload, default=str).encode("utf-8")
+        request = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json", "User-Agent": "docket-agent-hook"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=Hooks.TIMEOUT) as response:
+                body = response.read().decode("utf-8", errors="replace")
+                return (label, int(response.status), body.strip(), "")
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            return (label, int(exc.code), body.strip(), str(exc))
+        except Exception as exc:  # noqa: BLE001 - hook failures are non-blocking
+            return (label, -2, "", str(exc))
+
 
 def _hook_env(result: Any = None, run_record: dict[str, Any] | None = None) -> dict[str, str]:
     env: dict[str, str] = {}
@@ -190,6 +240,64 @@ def _hook_env(result: Any = None, run_record: dict[str, Any] | None = None) -> d
         env.setdefault("DOCKET_EXIT_CODE", str(getattr(result, "exit_code", "")))
         env.setdefault("DOCKET_DETAILS_JSON", json.dumps(getattr(result, "details", {})))
     return env
+
+
+def _agent_hook_url(hook: dict[str, Any]) -> str:
+    if hook.get("url"):
+        return str(hook["url"])
+    if hook.get("webhook_url"):
+        return str(hook["webhook_url"])
+    if hook.get("webhook_url_env"):
+        return os.environ.get(str(hook["webhook_url_env"]), "")
+    return ""
+
+
+def _agent_payload(
+    hook: dict[str, Any],
+    *,
+    result: Any = None,
+    run_record: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    task_name = ""
+    run_id = ""
+    status = ""
+    summary = ""
+    details: dict[str, Any] = {}
+    exit_code: int | None = None
+
+    if run_record:
+        task_name = str(run_record.get("task_name", ""))
+        run_id = str(run_record.get("run_id", ""))
+        status = str(run_record.get("status", ""))
+        summary = str(run_record.get("summary", ""))
+        details = run_record.get("details", {}) or {}
+        exit_code = run_record.get("exit_code")
+    if result is not None:
+        summary = str(getattr(result, "summary", summary))
+        details = getattr(result, "details", details) or {}
+        exit_code = getattr(result, "exit_code", exit_code)
+        status = status or ("succeeded" if getattr(result, "ok", False) else "failed")
+
+    details_json = json.dumps(details, default=str)
+    values = {
+        "task_name": task_name,
+        "run_id": run_id,
+        "status": status,
+        "exit_code": "" if exit_code is None else str(exit_code),
+        "summary": summary,
+        "details_json": details_json,
+    }
+    message_template = hook.get("message", "{task_name} {status}: {summary}")
+    message = str(message_template).format(**values)
+    return {
+        "task_name": task_name,
+        "run_id": run_id,
+        "status": status,
+        "exit_code": exit_code,
+        "summary": summary,
+        "details_json": details_json,
+        "message": message,
+    }
 
 
 def _expand_command(command: str, env: dict[str, str]) -> str:

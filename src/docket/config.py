@@ -406,9 +406,39 @@ def _is_int_code(value: Any) -> bool:
 def _require_hook(value: Any, key: str, *, context: str) -> None:
     if isinstance(value, str):
         return
-    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+    if isinstance(value, dict):
+        _validate_hook_spec(value, key, context=context)
         return
-    raise ConfigError(f"{context} key '{key}' must be a string or list of strings")
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                continue
+            if isinstance(item, dict):
+                _validate_hook_spec(item, key, context=context)
+                continue
+            raise ConfigError(f"{context} key '{key}' must be a string or list of hook specs")
+        return
+    raise ConfigError(f"{context} key '{key}' must be a string or list of hook specs")
+
+
+def _validate_hook_spec(value: dict[str, Any], key: str, *, context: str) -> None:
+    hook_type = value.get("type", "shell")
+    if hook_type not in {"shell", "agent"}:
+        raise ConfigError(f"{context} key '{key}.type' must be 'shell' or 'agent'")
+    if hook_type == "shell":
+        if "command" not in value or not isinstance(value["command"], str) or not value["command"]:
+            raise ConfigError(f"{context} key '{key}.command' must be a non-empty string")
+        return
+    has_url = any(
+        isinstance(value.get(name), str) and value.get(name)
+        for name in ("url", "webhook_url", "webhook_url_env")
+    )
+    if not has_url:
+        raise ConfigError(
+            f"{context} key '{key}' agent hook needs url, webhook_url, or webhook_url_env"
+        )
+    if "message" in value and not isinstance(value["message"], str):
+        raise ConfigError(f"{context} key '{key}.message' must be a string")
 
 
 def _validate_notify_config(value: Any, *, context: str) -> None:
