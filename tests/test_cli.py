@@ -924,3 +924,42 @@ class TestDoctorCommand:
             assert result.exit_code in (0, 1)
         finally:
             cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_doctor_agent_json_reports_operational_checks(
+        self, runner: CliRunner, docket_home: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        config_path = docket_home / "config.yaml"
+        config = yaml.safe_load(config_path.read_text())
+        config["tasks"]["agent-task"] = {
+            "type": "command",
+            "command": sys.executable,
+            "required_env": ["DOCKET_MISSING_TEST_ENV"],
+        }
+        config_path.write_text(yaml.dump(config))
+        with StateStore(docket_home / "state.db") as state:
+            for index in range(3):
+                state.record(
+                    "agent-task",
+                    exit_code=1,
+                    summary=f"failed {index}",
+                    started_at=f"2026-01-0{index + 1}T00:00:00+00:00",
+                    finished_at=f"2026-01-0{index + 1}T00:00:01+00:00",
+                )
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["--json", "doctor", "--agent"])
+            assert result.exit_code == 1, result.output
+            payload = json.loads(result.output)
+            checks = {check["name"]: check for check in payload["checks"]}
+            assert payload["healthy"] is False
+            assert checks["config_valid"]["ok"] is True
+            assert checks["state_db_accessible"]["ok"] is True
+            assert checks["agent-task:command_exists"]["ok"] is True
+            assert checks["agent-task:env:DOCKET_MISSING_TEST_ENV"]["ok"] is False
+            assert checks["agent-task:last_3_runs_all_failed"]["ok"] is False
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original

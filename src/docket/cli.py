@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -601,6 +602,142 @@ def _run_dependencies(
                 click.echo(f"Skipping '{task_name}': {reason}.")
             return False, results, reason
     return True, results, None
+
+
+def _command_exists(command_config: Any) -> tuple[bool, str]:
+    command = command_config[0] if isinstance(command_config, list) else command_config
+    if not isinstance(command, str) or not command:
+        return False, "command is missing"
+    path = Path(command)
+    if path.is_absolute() or path.parent != Path("."):
+        return (path.exists() and os.access(path, os.X_OK), f"{command} checked")
+    found = shutil.which(command)
+    if found:
+        return True, f"{found} found"
+    return False, f"{command} not found in PATH"
+
+
+def _rclone_remote_exists(remote: str) -> tuple[bool, str]:
+    remote_name = remote.split(":", 1)[0]
+    if not remote_name:
+        return False, "remote is empty"
+    rclone = shutil.which("rclone")
+    if not rclone:
+        return False, "rclone not found in PATH"
+    try:
+        completed = subprocess.run(
+            [rclone, "config", "show"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "rclone config show timed out"
+    if completed.returncode != 0:
+        return False, completed.stderr.strip() or "rclone config show failed"
+    pattern = re.compile(rf"^\[{re.escape(remote_name)}\]\s*$", re.MULTILINE)
+    if pattern.search(completed.stdout):
+        return True, f"remote '{remote_name}' found"
+    return False, f"remote '{remote_name}' not found"
+
+
+def _timer_active(task_name: str) -> tuple[bool, str]:
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return False, "systemctl not found"
+    unit = f"docket-{task_name}.timer"
+    completed = subprocess.run(
+        [systemctl, "--user", "is-active", unit],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    status_text = completed.stdout.strip() or completed.stderr.strip() or "unknown"
+    return completed.returncode == 0 and status_text == "active", f"{unit}: {status_text}"
+
+
+def _agent_doctor_checks(config: dict[str, Any]) -> list[dict[str, Any]]:
+    checks: list[dict[str, Any]] = []
+
+    try:
+        load_config()
+        checks.append({"name": "config_valid", "ok": True})
+    except ConfigError as exc:
+        checks.append({"name": "config_valid", "ok": False, "detail": str(exc)})
+
+    try:
+        with StateStore(config["state_dir"]) as state:
+            state.list_all()
+        checks.append({"name": "state_db_accessible", "ok": True})
+    except StateError as exc:
+        checks.append({"name": "state_db_accessible", "ok": False, "detail": str(exc)})
+
+    try:
+        registry = Registry(tasks_dir=config.get("tasks_dir"), task_configs=config.get("tasks"))
+        tasks = registry.discover()
+        checks.append({"name": "task_discovery", "ok": True, "detail": f"{len(tasks)} tasks"})
+    except RegistryError as exc:
+        checks.append({"name": "task_discovery", "ok": False, "detail": str(exc)})
+        tasks = {}
+
+    task_configs = config.get("tasks", {})
+    task_configs = task_configs if isinstance(task_configs, dict) else {}
+    with StateStore(config["state_dir"]) as state:
+        for task_name in sorted(tasks):
+            task_config = get_task_config(config, task_name)
+            if task_config.get("type") == "command":
+                ok, detail = _command_exists(task_config.get("command"))
+                checks.append(
+                    {"name": f"{task_name}:command_exists", "ok": ok, "detail": detail}
+                )
+
+            if task_config.get("tool") == "rclone" and isinstance(task_config.get("remote"), str):
+                ok, detail = _rclone_remote_exists(task_config["remote"])
+                checks.append(
+                    {"name": f"{task_name}:rclone_remote_exists", "ok": ok, "detail": detail}
+                )
+
+            for env_name in task_config.get("required_env", []):
+                ok = bool(os.environ.get(env_name))
+                detail = "set" if ok else "missing or empty"
+                checks.append(
+                    {"name": f"{task_name}:env:{env_name}", "ok": ok, "detail": detail}
+                )
+
+            if "schedule" in task_config:
+                ok, detail = _timer_active(task_name)
+                checks.append({"name": f"{task_name}:timer_active", "ok": ok, "detail": detail})
+
+            runs = state.list_runs(task_name=task_name, limit=3)
+            if len(runs) == 3 and all(
+                run["status"] in {"failed", "timed_out", "cancelled"}
+                or run["exit_code"] not in (None, 0, 2)
+                for run in runs
+            ):
+                checks.append(
+                    {
+                        "name": f"{task_name}:last_3_runs_all_failed",
+                        "ok": False,
+                        "detail": f"3 consecutive failures, last at {runs[0]['finished_at']}",
+                    }
+                )
+            elif runs:
+                checks.append(
+                    {
+                        "name": f"{task_name}:failure_pattern",
+                        "ok": True,
+                        "detail": "no last-3 failure streak",
+                    }
+                )
+
+    for task_name in sorted(set(task_configs) - set(tasks)):
+        checks.append(
+            {"name": f"{task_name}:configured_task_discovered", "ok": False, "detail": "not found"}
+        )
+
+    return checks
 
 
 def _build_result_output(
@@ -1697,8 +1834,9 @@ def health(ctx: click.Context) -> None:
 
 
 @cli.command()
+@click.option("--agent", is_flag=True, help="Run deeper agent-oriented operational checks.")
 @click.pass_context
-def doctor(ctx: click.Context) -> None:
+def doctor(ctx: click.Context, agent: bool) -> None:
     """Health check for the Docket installation itself."""
     config = _load_config()
     json_mode = ctx.obj["json_mode"]
@@ -1739,6 +1877,29 @@ def doctor(ctx: click.Context) -> None:
         checks.append({"check": "tasks_dir", "status": "ok", "path": tasks_dir})
     elif tasks_dir:
         checks.append({"check": "tasks_dir", "status": "missing", "path": tasks_dir})
+
+    if agent:
+        agent_checks = _agent_doctor_checks(config)
+        agent_ok = all(check["ok"] for check in agent_checks)
+        all_ok = all_ok and agent_ok
+        if json_mode:
+            click.echo(
+                json.dumps(
+                    {
+                        "healthy": all_ok,
+                        "checks": agent_checks,
+                        "installation_checks": checks,
+                    },
+                    indent=2,
+                    default=str,
+                )
+            )
+            ctx.exit(0 if all_ok else 1)
+            return
+        for check in agent_checks:
+            status = "ok" if check["ok"] else "error"
+            detail = f": {check['detail']}" if check.get("detail") else ""
+            checks.append({"check": check["name"], "status": status, "detail": detail})
 
     if json_mode:
         click.echo(json.dumps({"ok": all_ok, "checks": checks}, indent=2))
