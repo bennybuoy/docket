@@ -1309,6 +1309,17 @@ def cancel(ctx: click.Context, run_id: str) -> None:
             click.echo(f"Cancellation requested for run '{run_id}' (PID {pid}).")
 
 
+@cli.command("mcp")
+def mcp() -> None:
+    """Run Docket's MCP stdio server."""
+    try:
+        from docket.mcp_server import main as mcp_main
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    mcp_main()
+
+
 @cli.command()
 @click.argument("task_name")
 @click.pass_context

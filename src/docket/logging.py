@@ -94,7 +94,10 @@ def setup_logging(json_mode: bool = False, verbosity: int = 0) -> None:
     # Tag records with TTY status so HumanFormatter can skip colours.
     # We patch the filter onto the handler so it runs before formatting.
     def _tty_filter(record: logging.LogRecord) -> bool:
-        record.isatty = handler.stream.isatty()  # type: ignore[attr-defined]
+        try:
+            record.isatty = handler.stream.isatty()  # type: ignore[attr-defined]
+        except ValueError:
+            record.isatty = False  # type: ignore[attr-defined]
         return True
 
     handler.addFilter(_tty_filter)
