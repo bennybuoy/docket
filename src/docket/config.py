@@ -30,6 +30,7 @@ COMMON_TASK_KEYS = {
     "notify",
     "docket_bin",
     "description",
+    "agent_notes",
     "inputs",
     "outputs",
     "required_env",
@@ -191,7 +192,7 @@ def _validate_task_config(task_name: str, config: dict[str, Any]) -> None:
             _require_hook(config[key], key, context=context)
     if "notify" in config:
         _validate_notify_config(config["notify"], context=context)
-    for key in ("docket_bin", "description"):
+    for key in ("docket_bin", "description", "agent_notes"):
         if key in config:
             _require_str(config, key, context=context, allow_empty=False)
     if "type" in config:

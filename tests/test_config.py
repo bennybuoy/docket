@@ -236,6 +236,7 @@ class TestValidateConfig:
         sample_config["tasks"]["fetch-data"] = {
             "type": "command",
             "description": "Fetch data",
+            "agent_notes": "Takes a few minutes and needs API_TOKEN.",
             "command": "fetch-data",
             "args": ["--json"],
             "dry_run_args": ["--dry-run"],
@@ -252,6 +253,15 @@ class TestValidateConfig:
             "destructive": False,
         }
         validate_config(sample_config)
+
+    def test_agent_notes_must_be_string(self, sample_config: dict[str, Any]) -> None:
+        sample_config["tasks"]["fetch-data"] = {
+            "type": "command",
+            "command": "fetch-data",
+            "agent_notes": ["not", "a", "string"],
+        }
+        with pytest.raises(ConfigError, match="agent_notes"):
+            validate_config(sample_config)
 
     def test_dependency_cycle_is_rejected(self, sample_config: dict[str, Any]) -> None:
         sample_config["tasks"]["first"] = {

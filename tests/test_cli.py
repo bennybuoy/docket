@@ -136,6 +136,7 @@ class TestCapabilitiesCommand:
         config["tasks"]["echo-json"] = {
             "type": "command",
             "description": "Emit JSON for agents",
+            "agent_notes": "Safe to run repeatedly.",
             "command": sys.executable,
             "args": ["-c", "print('{\"count\": 2}')"],
             "output_format": "json",
@@ -152,7 +153,34 @@ class TestCapabilitiesCommand:
             payload = json.loads(result.output)
             tasks = {task["name"]: task for task in payload["tasks"]}
             assert tasks["echo-json"]["description"] == "Emit JSON for agents"
+            assert tasks["echo-json"]["agent_notes"] == "Safe to run repeatedly."
             assert tasks["echo-json"]["outputs"] == {"json": "Parsed JSON result"}
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_describe_json_includes_agent_notes(
+        self, runner: CliRunner, docket_home: Path
+    ) -> None:
+        import docket.config as cfg_mod
+
+        config_path = docket_home / "config.yaml"
+        config = yaml.safe_load(config_path.read_text())
+        config["tasks"]["echo-json"] = {
+            "type": "command",
+            "description": "Emit JSON for agents",
+            "agent_notes": "Requires network; safe to retry.",
+            "command": sys.executable,
+            "args": ["-c", "print('{\"count\": 2}')"],
+        }
+        config_path.write_text(yaml.dump(config))
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["--json", "describe", "echo-json"])
+            assert result.exit_code == 0, result.output
+            payload = json.loads(result.output)
+            assert payload["agent_notes"] == "Requires network; safe to retry."
         finally:
             cfg_mod.DEFAULT_CONFIG_PATH = original
 

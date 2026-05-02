@@ -382,17 +382,19 @@ def _task_metadata(
     cls: type[Any],
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    config = config or {}
     return {
         "name": name,
         "description": cls.description,
+        "agent_notes": config.get("agent_notes", ""),
         "inputs": getattr(cls, "inputs", {}),
         "outputs": getattr(cls, "outputs", {}),
         "schema": getattr(cls, "schema", {}),
         "required_env": getattr(cls, "required_env", []),
         "destructive": bool(getattr(cls, "destructive", False)),
         "network": bool(getattr(cls, "network", False)),
-        "configured": config is not None,
-        "config": config or {},
+        "configured": bool(config),
+        "config": config,
     }
 
 
