@@ -11,7 +11,7 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -117,6 +117,12 @@ COMMAND_CAPABILITIES = [
         "name": "cancel <run_id>",
         "summary": "Cancel a running async task.",
         "agent_use": "Stop work that is no longer needed or appears unsafe.",
+        "json": True,
+    },
+    {
+        "name": "health",
+        "summary": "Summarize task health across the Docket installation.",
+        "agent_use": "Check for failed, degraded, stale, or never-run tasks in one call.",
         "json": True,
     },
 ]
@@ -441,6 +447,115 @@ class {class_name}(BaseTask):
             dry_run=True,
         )
 '''
+
+
+def _cron_interval_seconds(schedule: str) -> float | None:
+    parts = schedule.strip().split()
+    if len(parts) != 5:
+        return None
+    minute, hour, day_of_month, month, day_of_week = parts
+    if minute.startswith("*/") and hour == day_of_month == month == day_of_week == "*":
+        return _positive_int_seconds(minute[2:], 60)
+    if minute == "0" and hour.startswith("*/") and day_of_month == month == day_of_week == "*":
+        return _positive_int_seconds(hour[2:], 3600)
+    if minute not in {"*", ""} and hour == "*" and day_of_month == month == day_of_week == "*":
+        return 3600
+    if minute not in {"*", ""} and hour not in {"*", ""}:
+        if day_of_month == month == day_of_week == "*":
+            return 86400
+        if day_of_week != "*" and day_of_month == "*" and month == "*":
+            return 7 * 86400
+        if day_of_month != "*" and month == "*" and day_of_week == "*":
+            return 31 * 86400
+    return None
+
+
+def _positive_int_seconds(value: str, multiplier: int) -> float | None:
+    try:
+        number = int(value)
+    except ValueError:
+        return None
+    if number <= 0:
+        return None
+    return float(number * multiplier)
+
+
+def _consecutive_failures(runs: list[dict[str, Any]]) -> int:
+    count = 0
+    for run_record in runs:
+        if run_record["status"] == "succeeded" or run_record["exit_code"] in (0, 2):
+            break
+        if run_record["status"] in {"failed", "timed_out", "cancelled"} or (
+            run_record["exit_code"] not in (None, 0, 2)
+        ):
+            count += 1
+    return count
+
+
+def _health_payload(config: dict[str, Any]) -> dict[str, Any]:
+    registry = Registry(tasks_dir=config.get("tasks_dir"), task_configs=config.get("tasks"))
+    try:
+        tasks = registry.discover()
+    except RegistryError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    categories: dict[str, list[str]] = {
+        "healthy": [],
+        "degraded": [],
+        "failed": [],
+        "stale": [],
+        "never_run": [],
+    }
+    details: dict[str, dict[str, Any]] = {}
+    now = datetime.now(timezone.utc)
+
+    with StateStore(config["state_dir"]) as state:
+        for name in sorted(tasks):
+            task_config = get_task_config(config, name)
+            latest = state.get(name)
+            runs = state.list_runs(task_name=name, limit=10)
+            consecutive_failures = _consecutive_failures(runs)
+            task_detail: dict[str, Any] = {
+                "last_run": latest,
+                "consecutive_failures": consecutive_failures,
+            }
+
+            if latest is None:
+                category = "never_run"
+            elif latest["exit_code"] not in (0, 2):
+                category = "failed"
+            else:
+                category = "healthy"
+                interval_seconds = None
+                schedule = task_config.get("schedule")
+                if isinstance(schedule, str):
+                    interval_seconds = _cron_interval_seconds(schedule)
+                    task_detail["schedule"] = schedule
+                    task_detail["schedule_interval_seconds"] = interval_seconds
+                if interval_seconds:
+                    last_run = datetime.fromisoformat(latest["last_run"])
+                    if last_run.tzinfo is None:
+                        last_run = last_run.replace(tzinfo=timezone.utc)
+                    age = now - last_run
+                    task_detail["seconds_since_last_run"] = round(age.total_seconds(), 3)
+                    if age > timedelta(seconds=2 * interval_seconds):
+                        category = "stale"
+                if category == "healthy" and any(
+                    run["status"] in {"failed", "timed_out", "cancelled"}
+                    or run["exit_code"] not in (None, 0, 2)
+                    for run in runs[1:5]
+                ):
+                    category = "degraded"
+
+            task_detail["category"] = category
+            details[name] = task_detail
+            categories[category].append(name)
+
+    summary = ", ".join(
+        f"{len(categories[name])} {name.replace('_', ' ')}"
+        for name in ("healthy", "degraded", "failed", "stale", "never_run")
+    )
+    return {**categories, "summary": summary, "details": details}
 
 
 def _build_result_output(
@@ -1480,6 +1595,25 @@ def configure(ctx: click.Context) -> None:
             click.echo(f"Invalid configuration: {exc}", err=True)
             if not click.confirm("Re-edit to fix?", default=True):
                 raise click.ClickException("Aborted; config file may be invalid.") from None
+
+
+@cli.command()
+@click.pass_context
+def health(ctx: click.Context) -> None:
+    """Summarize task health from latest state and run history."""
+    config = _load_config()
+    json_mode = ctx.obj["json_mode"]
+    payload = _health_payload(config)
+
+    if json_mode:
+        click.echo(json.dumps(payload, indent=2, default=str))
+        return
+
+    click.echo(payload["summary"])
+    for category in ("failed", "degraded", "stale", "never_run", "healthy"):
+        tasks = payload[category]
+        if tasks:
+            click.echo(f"  {category}: {', '.join(tasks)}")
 
 
 @cli.command()

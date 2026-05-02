@@ -250,6 +250,79 @@ class TestCapabilitiesCommand:
             cfg_mod.DEFAULT_CONFIG_PATH = original
 
 
+class TestHealthCommand:
+    def test_health_json_classifies_tasks(self, runner: CliRunner, docket_home: Path) -> None:
+        import docket.config as cfg_mod
+
+        config_path = docket_home / "config.yaml"
+        config = yaml.safe_load(config_path.read_text())
+        config["tasks"]["ok-task"] = {
+            "type": "command",
+            "command": sys.executable,
+            "args": ["-c", "print('ok')"],
+        }
+        config["tasks"]["degraded-task"] = {
+            "type": "command",
+            "command": sys.executable,
+            "args": ["-c", "print('ok')"],
+        }
+        config["tasks"]["failed-task"] = {
+            "type": "command",
+            "command": sys.executable,
+            "args": ["-c", "raise SystemExit(1)"],
+        }
+        config["tasks"]["stale-task"] = {
+            "type": "command",
+            "command": sys.executable,
+            "schedule": "0 2 * * *",
+        }
+        config["tasks"]["never-task"] = {
+            "type": "command",
+            "command": sys.executable,
+        }
+        config_path.write_text(yaml.dump(config))
+
+        with StateStore(docket_home / "state.db") as state:
+            state.record("ok-task", exit_code=0, summary="ok")
+            state.record(
+                "degraded-task",
+                exit_code=1,
+                summary="older failure",
+                started_at="2026-01-01T00:00:00+00:00",
+                finished_at="2026-01-01T00:00:01+00:00",
+            )
+            state.record(
+                "degraded-task",
+                exit_code=0,
+                summary="latest success",
+                started_at="2026-01-02T00:00:00+00:00",
+                finished_at="2026-01-02T00:00:01+00:00",
+            )
+            state.record("failed-task", exit_code=1, summary="failed")
+            state.record(
+                "stale-task",
+                exit_code=0,
+                summary="old success",
+                started_at="2026-01-01T00:00:00+00:00",
+                finished_at="2026-01-01T00:00:01+00:00",
+            )
+
+        original = cfg_mod.DEFAULT_CONFIG_PATH
+        cfg_mod.DEFAULT_CONFIG_PATH = config_path
+        try:
+            result = runner.invoke(cli, ["--json", "health"])
+            assert result.exit_code == 0, result.output
+            payload = json.loads(result.output)
+            assert "ok-task" in payload["healthy"]
+            assert "degraded-task" in payload["degraded"]
+            assert "failed-task" in payload["failed"]
+            assert "stale-task" in payload["stale"]
+            assert "never-task" in payload["never_run"]
+            assert payload["details"]["failed-task"]["consecutive_failures"] == 1
+        finally:
+            cfg_mod.DEFAULT_CONFIG_PATH = original
+
+
 class TestNewTaskCommand:
     def test_new_task_creates_drop_in_file(self, runner: CliRunner, docket_home: Path) -> None:
         import docket.config as cfg_mod
