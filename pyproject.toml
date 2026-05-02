@@ -38,9 +38,13 @@ dev = [
     "pytest-cov>=4.0",
     "ruff>=0.1",
 ]
+mcp = [
+    "mcp>=1.0",
+]
 
 [project.scripts]
 docket = "docket.cli:cli"
+docket-mcp = "docket.mcp_server:main"
 
 [project.entry-points."docket.tasks"]
 backup = "docket.tasks.backup:BackupTask"

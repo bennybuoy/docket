@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 import docket.notify
+import docket.hooks
 from docket.hooks import Hooks
 from docket.task import TaskResult
 
@@ -255,6 +256,93 @@ class TestNativeNotifications:
         hooks = Hooks({"notify": {"on": "success", "discord": {}}})
         results = hooks.run_notifications("success", TaskResult(ok=True, summary="done"))
         assert results == [("notify:discord", -2, "", "Missing Discord webhook URL")]
+
+
+class TestAgentHooks:
+    def test_agent_hook_posts_structured_payload(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[dict[str, Any]] = []
+
+        class Response:
+            status = 202
+
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'{"accepted": true}'
+
+        def fake_urlopen(request: Any, timeout: float) -> Response:
+            calls.append(
+                {
+                    "url": request.full_url,
+                    "payload": json.loads(request.data.decode("utf-8")),
+                    "timeout": timeout,
+                }
+            )
+            return Response()
+
+        monkeypatch.setattr(docket.hooks.urllib.request, "urlopen", fake_urlopen)
+        hooks = Hooks(
+            {
+                "on_failure": [
+                    {
+                        "type": "agent",
+                        "url": "https://agent.example.test/hook",
+                        "message": "Backup failed: {summary}. Run ID: {run_id}.",
+                    }
+                ]
+            }
+        )
+        results = hooks.run_hooks(
+            "on_failure",
+            TaskResult(ok=False, summary="disk full", details={"path": "/data"}),
+            {
+                "run_id": "run-123",
+                "task_name": "backup",
+                "status": "failed",
+                "exit_code": 1,
+                "summary": "disk full",
+                "details": {"path": "/data"},
+            },
+        )
+
+        assert results == [("agent:https://agent.example.test/hook", 202, '{"accepted": true}', "")]
+        assert calls[0]["payload"]["task_name"] == "backup"
+        assert calls[0]["payload"]["run_id"] == "run-123"
+        assert calls[0]["payload"]["exit_code"] == 1
+        assert calls[0]["payload"]["details_json"] == '{"path": "/data"}'
+        assert calls[0]["payload"]["message"] == "Backup failed: disk full. Run ID: run-123."
+
+    def test_agent_hook_uses_url_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class Response:
+            status = 204
+
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b""
+
+        seen: list[str] = []
+
+        def fake_urlopen(request: Any, timeout: float) -> Response:
+            seen.append(request.full_url)
+            return Response()
+
+        monkeypatch.setenv("AGENT_HOOK_URL", "https://agent.example.test/env")
+        monkeypatch.setattr(docket.hooks.urllib.request, "urlopen", fake_urlopen)
+        hooks = Hooks({"on_complete": {"type": "agent", "webhook_url_env": "AGENT_HOOK_URL"}})
+        results = hooks.run_hooks("on_complete", TaskResult(ok=True, summary="done"))
+
+        assert results[0][0] == "agent:https://agent.example.test/env"
+        assert results[0][1] == 204
+        assert seen == ["https://agent.example.test/env"]
 
 
 class TestNoHooks:

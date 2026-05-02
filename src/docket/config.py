@@ -30,9 +30,11 @@ COMMON_TASK_KEYS = {
     "notify",
     "docket_bin",
     "description",
+    "agent_notes",
     "inputs",
     "outputs",
     "required_env",
+    "depends_on",
     "network",
     "destructive",
 }
@@ -174,6 +176,7 @@ def validate_config(config: dict[str, Any]) -> None:
         if not isinstance(task_config, dict):
             raise ConfigError(f"Task '{task_name}' config must be a mapping")
         _validate_task_config(task_name, task_config)
+    _validate_dependency_graph(tasks)
 
 
 def _validate_task_config(task_name: str, config: dict[str, Any]) -> None:
@@ -189,7 +192,7 @@ def _validate_task_config(task_name: str, config: dict[str, Any]) -> None:
             _require_hook(config[key], key, context=context)
     if "notify" in config:
         _validate_notify_config(config["notify"], context=context)
-    for key in ("docket_bin", "description"):
+    for key in ("docket_bin", "description", "agent_notes"):
         if key in config:
             _require_str(config, key, context=context, allow_empty=False)
     if "type" in config:
@@ -200,6 +203,8 @@ def _validate_task_config(task_name: str, config: dict[str, Any]) -> None:
         _require_str_mapping(config, "outputs", context=context)
     if "required_env" in config:
         _require_str_list(config, "required_env", context=context)
+    if "depends_on" in config:
+        _require_str_list(config, "depends_on", context=context)
     for key in ("network", "destructive"):
         if key in config:
             _require_bool(config, key, context=context)
@@ -403,12 +408,68 @@ def _is_int_code(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _validate_dependency_graph(tasks: dict[str, Any]) -> None:
+    graph = {
+        name: cfg.get("depends_on", [])
+        for name, cfg in tasks.items()
+        if isinstance(cfg, dict) and isinstance(cfg.get("depends_on", []), list)
+    }
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(name: str, path: list[str]) -> None:
+        if name in visited:
+            return
+        if name in visiting:
+            cycle = " -> ".join([*path, name])
+            raise ConfigError(f"Task dependency cycle detected: {cycle}")
+        visiting.add(name)
+        for dep in graph.get(name, []):
+            if dep in graph:
+                visit(dep, [*path, name])
+        visiting.remove(name)
+        visited.add(name)
+
+    for task_name in graph:
+        visit(task_name, [])
+
+
 def _require_hook(value: Any, key: str, *, context: str) -> None:
     if isinstance(value, str):
         return
-    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+    if isinstance(value, dict):
+        _validate_hook_spec(value, key, context=context)
         return
-    raise ConfigError(f"{context} key '{key}' must be a string or list of strings")
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                continue
+            if isinstance(item, dict):
+                _validate_hook_spec(item, key, context=context)
+                continue
+            raise ConfigError(f"{context} key '{key}' must be a string or list of hook specs")
+        return
+    raise ConfigError(f"{context} key '{key}' must be a string or list of hook specs")
+
+
+def _validate_hook_spec(value: dict[str, Any], key: str, *, context: str) -> None:
+    hook_type = value.get("type", "shell")
+    if hook_type not in {"shell", "agent"}:
+        raise ConfigError(f"{context} key '{key}.type' must be 'shell' or 'agent'")
+    if hook_type == "shell":
+        if "command" not in value or not isinstance(value["command"], str) or not value["command"]:
+            raise ConfigError(f"{context} key '{key}.command' must be a non-empty string")
+        return
+    has_url = any(
+        isinstance(value.get(name), str) and value.get(name)
+        for name in ("url", "webhook_url", "webhook_url_env")
+    )
+    if not has_url:
+        raise ConfigError(
+            f"{context} key '{key}' agent hook needs url, webhook_url, or webhook_url_env"
+        )
+    if "message" in value and not isinstance(value["message"], str):
+        raise ConfigError(f"{context} key '{key}.message' must be a string")
 
 
 def _validate_notify_config(value: Any, *, context: str) -> None:

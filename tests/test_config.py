@@ -120,6 +120,23 @@ class TestValidateConfig:
         with pytest.raises(ConfigError, match="on_success"):
             validate_config(sample_config)
 
+    def test_agent_hook_config_is_validated(self, sample_config: dict[str, Any]) -> None:
+        sample_config["tasks"]["backup"]["on_failure"] = [
+            {
+                "type": "agent",
+                "url": "https://agent.example.test/hook",
+                "message": "Failed: {summary}",
+            }
+        ]
+        validate_config(sample_config)
+
+    def test_agent_hook_requires_url(self, sample_config: dict[str, Any]) -> None:
+        sample_config["tasks"]["backup"]["on_failure"] = [
+            {"type": "agent", "message": "Failed: {summary}"}
+        ]
+        with pytest.raises(ConfigError, match="agent hook needs"):
+            validate_config(sample_config)
+
     def test_on_complete_hook_is_validated(self, sample_config: dict[str, Any]) -> None:
         sample_config["tasks"]["backup"]["on_complete"] = ["ok", 1]
         with pytest.raises(ConfigError, match="on_complete"):
@@ -219,6 +236,7 @@ class TestValidateConfig:
         sample_config["tasks"]["fetch-data"] = {
             "type": "command",
             "description": "Fetch data",
+            "agent_notes": "Takes a few minutes and needs API_TOKEN.",
             "command": "fetch-data",
             "args": ["--json"],
             "dry_run_args": ["--dry-run"],
@@ -230,10 +248,34 @@ class TestValidateConfig:
             "inputs": {"api_url": "Endpoint"},
             "outputs": {"events": "JSONL events"},
             "required_env": ["API_TOKEN"],
+            "depends_on": ["prepare-data"],
             "network": True,
             "destructive": False,
         }
         validate_config(sample_config)
+
+    def test_agent_notes_must_be_string(self, sample_config: dict[str, Any]) -> None:
+        sample_config["tasks"]["fetch-data"] = {
+            "type": "command",
+            "command": "fetch-data",
+            "agent_notes": ["not", "a", "string"],
+        }
+        with pytest.raises(ConfigError, match="agent_notes"):
+            validate_config(sample_config)
+
+    def test_dependency_cycle_is_rejected(self, sample_config: dict[str, Any]) -> None:
+        sample_config["tasks"]["first"] = {
+            "type": "command",
+            "command": "first",
+            "depends_on": ["second"],
+        }
+        sample_config["tasks"]["second"] = {
+            "type": "command",
+            "command": "second",
+            "depends_on": ["first"],
+        }
+        with pytest.raises(ConfigError, match="dependency cycle"):
+            validate_config(sample_config)
 
     def test_command_task_rejects_unknown_output_format(
         self, sample_config: dict[str, Any]
