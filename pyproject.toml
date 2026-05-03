@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "docket-cli"
-version = "0.2.0"
+version = "0.2.1"
 description = "Deterministic task runner for AI agents — replaces shell scripts and token-burning LLM cron jobs"
 readme = "README.md"
 license-files = []
