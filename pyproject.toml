@@ -3,11 +3,11 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "docket"
-version = "0.1.0"
+name = "docket-cli"
+version = "0.2.0"
 description = "Deterministic task runner for AI agents — replaces shell scripts and token-burning LLM cron jobs"
 readme = "README.md"
-license = "MIT"
+license-files = []
 requires-python = ">=3.11"
 authors = [{ name = "Docket Contributors" }]
 keywords = ["task-runner", "cli", "agent", "automation", "cron"]
@@ -50,6 +50,9 @@ docket-mcp = "docket.mcp_server:main"
 backup = "docket.tasks.backup:BackupTask"
 hbackup = "docket.tasks.hbackup:HBackupTask"
 health-check = "docket.tasks.health_check:HealthCheckTask"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/docket"]
 
 [tool.ruff]
 target-version = "py311"

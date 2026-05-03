@@ -29,7 +29,7 @@ Docket gives AI agents and systemd timers a structured, self-documenting entry p
 
 ```bash
 # Install from PyPI
-pip install docket
+pip install docket-cli
 
 # Install for development
 pip install -e ".[dev]"
