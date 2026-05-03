@@ -11,6 +11,7 @@ import urllib.request
 from typing import Any
 
 from docket.notify import Notifier
+from docket.utils import safe_format
 
 logger = logging.getLogger("docket.hooks")
 ENV_VAR_RE = re.compile(r"\$(?P<unix>[A-Za-z_][A-Za-z0-9_]*)|%(?P<windows>[A-Za-z_][A-Za-z0-9_]*)%")
@@ -288,7 +289,7 @@ def _agent_payload(
         "details_json": details_json,
     }
     message_template = hook.get("message", "{task_name} {status}: {summary}")
-    message = str(message_template).format(**values)
+    message = safe_format(str(message_template), values)
     return {
         "task_name": task_name,
         "run_id": run_id,

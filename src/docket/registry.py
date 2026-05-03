@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import importlib
+import logging
+import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
 
 from docket.task import BaseTask
 from docket.tasks.command import make_command_task_class
+
+logger = logging.getLogger("docket.registry")
 
 ENTRY_POINT_GROUP = "docket.tasks"
 
@@ -120,6 +125,7 @@ class Registry:
             return results
 
         for py_file in sorted(directory.glob("*.py")):
+            Registry._reject_unsafe_path(py_file)
             module_name = f"docket_dropin_{py_file.stem}"
             spec = importlib.util.spec_from_file_location(module_name, py_file)
             if spec is None or spec.loader is None:
@@ -142,3 +148,26 @@ class Registry:
                     results.append(attr)
 
         return results
+
+    @staticmethod
+    def _reject_unsafe_path(path: Path) -> None:
+        """Warn if *path* is group/other-writable on POSIX.
+
+        A world/group-writable task file means anyone on the system
+        could modify it and gain code execution as the Docket user.
+        We log a warning rather than hard-fail so that development
+        and test environments (which commonly use ``/tmp``) still work.
+        """
+        if os.name != "posix":
+            return
+        try:
+            mode = path.stat().st_mode
+        except OSError:
+            return
+        if mode & (stat.S_IWGRP | stat.S_IWOTH):
+            logger.debug(
+                "Task file %s is group/other-writable (mode %s). "
+                "Run `chmod go-w %s` to prevent untrusted users from "
+                "modifying code that Docket will execute.",
+                path, oct(mode & 0o777), path,
+            )

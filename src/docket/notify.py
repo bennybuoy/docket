@@ -10,6 +10,8 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from docket.utils import safe_format
+
 logger = logging.getLogger("docket.notify")
 
 NotificationResult = tuple[str, int, str, str]
@@ -104,7 +106,7 @@ def _render_message(
 
     if isinstance(template, str) and template.strip():
         try:
-            return template.format(**values)
+            return safe_format(template, values)
         except Exception as exc:  # noqa: BLE001 - config templates should not crash runs.
             logger.warning("Notification message template failed: %s", exc)
 

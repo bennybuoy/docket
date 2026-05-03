@@ -150,6 +150,9 @@ def _class_name_from_task_name(task_name: str) -> str:
 
 
 def _task_template(task_name: str, class_name: str, description: str) -> str:
+    # `description` is interpolated as a Python repr (e.g. "foo" -> '"foo"')
+    # so attacker-controlled CLI input cannot break out of the string literal
+    # and inject code that would later run when the registry imports this file.
     return f'''"""Drop-in Docket task: {task_name}."""
 
 from __future__ import annotations
@@ -162,7 +165,7 @@ from docket.task import BaseTask, TaskResult
 
 class {class_name}(BaseTask):
     name = "{task_name}"
-    description = "{description}"
+    description = {description!r}
     inputs = {{
         "output_path": "File path for the generated artifact",
     }}
@@ -301,9 +304,16 @@ def new_task(ctx: click.Context, task_name: str, description: str | None, force:
             "Task name must start with a lowercase letter and contain only lowercase "
             "letters, digits, and hyphens."
         )
+    if description is not None and any(ch in description for ch in ("\n", "\r", "\x00")):
+        raise click.ClickException("Task description must be a single line.")
 
     tasks_dir = Path(config["tasks_dir"])
     tasks_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(tasks_dir, 0o700)
+        except OSError:
+            pass
     task_path = tasks_dir / f"{task_name.replace('-', '_')}.py"
     if task_path.exists() and not force:
         raise click.ClickException(f"Task file already exists: {task_path}")
