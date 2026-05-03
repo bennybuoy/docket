@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -14,6 +15,18 @@ logger = logging.getLogger("docket.notify")
 
 NotificationResult = tuple[str, int, str, str]
 VALID_NOTIFY_EVENTS = {"success", "failure", "complete"}
+SAFE_FIELD_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+
+
+def _safe_format(template: str, values: dict[str, Any]) -> str:
+    """Resolve only flat ``{name}`` placeholders. No attribute or item access.
+
+    Replaces ``str.format(**values)`` to prevent attribute traversal
+    (``{x.__class__.__mro__[1]}``) when *template* comes from config.
+    """
+    def replace(match: re.Match[str]) -> str:
+        return str(values.get(match.group(1), match.group(0)))
+    return SAFE_FIELD_RE.sub(replace, template)
 
 
 class NotificationError(Exception):
@@ -104,7 +117,7 @@ def _render_message(
 
     if isinstance(template, str) and template.strip():
         try:
-            return template.format(**values)
+            return _safe_format(template, values)
         except Exception as exc:  # noqa: BLE001 - config templates should not crash runs.
             logger.warning("Notification message template failed: %s", exc)
 

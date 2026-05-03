@@ -14,6 +14,18 @@ from docket.notify import Notifier
 
 logger = logging.getLogger("docket.hooks")
 ENV_VAR_RE = re.compile(r"\$(?P<unix>[A-Za-z_][A-Za-z0-9_]*)|%(?P<windows>[A-Za-z_][A-Za-z0-9_]*)%")
+SAFE_FIELD_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+
+
+def _safe_format(template: str, values: dict[str, Any]) -> str:
+    """Resolve only flat ``{name}`` placeholders. No attribute or item access.
+
+    Replaces ``str.format(**values)`` to prevent attribute traversal
+    (``{x.__class__.__mro__[1]}``) when *template* comes from config.
+    """
+    def replace(match: re.Match[str]) -> str:
+        return str(values.get(match.group(1), match.group(0)))
+    return SAFE_FIELD_RE.sub(replace, template)
 
 
 class Hooks:
@@ -288,7 +300,7 @@ def _agent_payload(
         "details_json": details_json,
     }
     message_template = hook.get("message", "{task_name} {status}: {summary}")
-    message = str(message_template).format(**values)
+    message = _safe_format(str(message_template), values)
     return {
         "task_name": task_name,
         "run_id": run_id,

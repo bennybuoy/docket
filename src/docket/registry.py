@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib
+import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -119,7 +121,13 @@ class Registry:
         if not directory.is_dir():
             return results
 
+        # Refuse to import code from a world/group-writable directory on POSIX
+        # — anyone else with write access could drop a .py file and gain code
+        # execution as the user the next time docket runs.
+        Registry._reject_unsafe_dir(directory)
+
         for py_file in sorted(directory.glob("*.py")):
+            Registry._reject_unsafe_dir(py_file)
             module_name = f"docket_dropin_{py_file.stem}"
             spec = importlib.util.spec_from_file_location(module_name, py_file)
             if spec is None or spec.loader is None:
@@ -142,3 +150,19 @@ class Registry:
                     results.append(attr)
 
         return results
+
+    @staticmethod
+    def _reject_unsafe_dir(path: Path) -> None:
+        """Raise RegistryError if *path* is group/other-writable on POSIX."""
+        if os.name != "posix":
+            return
+        try:
+            mode = path.stat().st_mode
+        except OSError:
+            return
+        if mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise RegistryError(
+                f"Refusing to load tasks from {path}: "
+                f"path is group/other-writable (mode {oct(mode & 0o777)}). "
+                f"Run `chmod go-w {path}` to fix."
+            )
