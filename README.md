@@ -1,38 +1,53 @@
-# Docket
+<p align="center">
+  <img src="assets/banner.png" alt="Docket — Deterministic task runner for AI agents" width="100%">
+</p>
 
-**Deterministic task runner for AI agents and systemd timers.**
+<p align="center">
+  <strong>Deterministic task runner for AI agents & systemd timers</strong>
+</p>
 
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
-[![MIT License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-321%20passing-brightgreen.svg)](tests/)
+<p align="center">
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/tests-321%20passing-brightgreen.svg" alt="Tests"></a>
+  <a href="https://pypi.org/project/docket-cli/"><img src="https://img.shields.io/pypi/v/docket-cli.svg" alt="PyPI"></a>
+</p>
 
-Docket gives AI agents and systemd timers a structured, self-documenting entry point for deterministic scheduled tasks — replacing shell scripts and token-burning LLM cron jobs for ops work that doesn't need reasoning. Every task produces structured JSON output, supports dry-run previews, and tracks state in SQLite so agents and schedulers can inspect results without re-running.
+---
 
-## Features
+> Replace shell scripts and token-burning LLM cron jobs with a structured, self-documenting CLI. Every task produces JSON output, supports dry-run, and tracks state in SQLite — so agents and schedulers can inspect results without re-running.
 
-- ✅ **Deterministic task runner** — a clean CLI for ops work that doesn't need LLM reasoning
-- ✅ **Structured JSON output** — `--json` flag for machine / agent consumption
-- ✅ **Dry-run support** — `--dry-run` on every task, no side effects
-- ✅ **Configurable retry with exponential backoff** — per-task `retry` and `backoff_base`
-- ✅ **Lock files** — prevent concurrent runs of the same task (`--force` to bypass)
-- ✅ **Notification hooks** — `on_success` / `on_failure` / `on_complete` shell commands
-- ✅ **systemd timer generation** — `docket install` writes `.service` + `.timer` units
-- ✅ **Config editing** — `docket configure` opens config in `$EDITOR` with validation
-- ✅ **Health self-check** — `docket doctor` verifies your installation
-- ✅ **Drop-in task discovery** — entry points + `~/.docket/tasks/` directory
-- ✅ **SQLite-backed state tracking** — last run, exit code, and summary per task
-- ✅ **Agent self-discovery** — `docket --json capabilities` describes commands, tasks, inputs, outputs, and safety flags
-- ✅ **Async run receipts** — long tasks return a durable `run_id`, logs path, wait/status commands, and polling hint
-- ✅ **Command task adapter** — wrap Rust, Go, Bash, Node, or any executable as an agent-visible task
-
-## Installation
+⚡ **Quick demo:**
 
 ```bash
-# Install from PyPI
 pip install docket-cli
+docket configure          # create ~/.docket/config.yaml
+docket --json capabilities   # ← agents start here
+docket run backup --dry-run  # safe preview, no side effects
+docket run backup --async    # fire & forget, get a run_id back
+```
 
-# Install for development
-pip install -e ".[dev]"
+## Why Docket?
+
+| Problem | Docket's answer |
+|---------|----------------|
+| Shell scripts don't speak JSON | `--json` on every command, structured output everywhere |
+| Cron jobs fail silently | SQLite state tracking, completion hooks, native notifications |
+| Agents burn tokens on simple ops | Deterministic tasks — no LLM needed, `--json` contract for agents |
+| Long-running tasks block | `--async` returns a `run_id`, `docket wait` / `docket logs` to follow up |
+| No way to preview before running | `--dry-run` on every task, zero side effects |
+
+## Install
+
+```bash
+pip install docket-cli
+```
+
+Dev setup:
+
+```bash
+git clone https://github.com/bennybuoy/docket.git
+cd docket && pip install -e ".[dev]"
 ```
 
 ## Quick start
