@@ -660,10 +660,16 @@ def health() -> dict[str, Any]:
     now = datetime.now(timezone.utc)
 
     with StateStore(config["state_dir"]) as state:
+        configured_tasks = config.get("tasks", {}) if isinstance(config.get("tasks"), dict) else {}
         for name in sorted(tasks):
             task_config = get_task_config(config, name)
             latest = state.get(name)
             runs = state.list_runs(task_name=name, limit=10)
+            # Health should report operational tasks, not every built-in starter
+            # task merely because it is discoverable. Skip built-ins that have
+            # never been configured and have no recorded state/history.
+            if name not in configured_tasks and latest is None and not runs:
+                continue
             consecutive_failures = _consecutive_failures(runs)
             task_detail: dict[str, Any] = {
                 "last_run": latest,

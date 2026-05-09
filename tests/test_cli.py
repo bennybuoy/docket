@@ -346,6 +346,10 @@ class TestHealthCommand:
             assert "failed-task" in payload["failed"]
             assert "stale-task" in payload["stale"]
             assert "never-task" in payload["never_run"]
+            assert "backup" not in payload["never_run"]
+            assert "hbackup" not in payload["never_run"]
+            assert "backup" not in payload["details"]
+            assert "hbackup" not in payload["details"]
             assert payload["details"]["failed-task"]["consecutive_failures"] == 1
         finally:
             cfg_mod.DEFAULT_CONFIG_PATH = original
