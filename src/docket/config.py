@@ -61,6 +61,11 @@ BACKUP_KEYS = {
     "hbackup_command",
     "output",
     "excludes",
+    "gog_bin",
+    "account",
+    "parent",
+    "archive_name",
+    "mime_type",
 }
 
 HBACKUP_KEYS = {
@@ -226,9 +231,9 @@ def _validate_backup_config(config: dict[str, Any]) -> None:
             _require_str(config, key, context=context, allow_empty=False)
     if "tool" in config:
         tool = config["tool"]
-        if tool not in {"rclone", "rsync", "hbackup"}:
+        if tool not in {"rclone", "rsync", "hbackup", "gog"}:
             raise ConfigError(
-                "task 'backup' key 'tool' must be 'rclone', 'rsync', or 'hbackup'"
+                "task 'backup' key 'tool' must be 'rclone', 'rsync', 'hbackup', or 'gog'"
             )
     if "extra_args" in config:
         _require_str_list(config, "extra_args", context=context)
@@ -243,6 +248,9 @@ def _validate_backup_config(config: dict[str, Any]) -> None:
             raise ConfigError("task 'backup' key 'hbackup_command' must be 'backup' or 'auto'")
     if "excludes" in config:
         _require_str_list(config, "excludes", context=context)
+    for key in ("gog_bin", "account", "parent", "archive_name", "mime_type"):
+        if key in config:
+            _require_str(config, key, context=context, allow_empty=False)
 
 
 def _validate_hbackup_config(config: dict[str, Any]) -> None:

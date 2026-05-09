@@ -129,6 +129,21 @@ class BackupOverride(BaseTask):
             # but the dict should have exactly one "backup" entry.
             assert tasks["backup"].name == "backup"
 
+    def test_configured_command_task_overrides_entry_point(self) -> None:
+        registry = Registry(
+            task_configs={
+                "backup": {
+                    "type": "command",
+                    "description": "Local explicit backup command",
+                    "command": ["/bin/true"],
+                }
+            }
+        )
+        task_cls = registry.get("backup")
+        assert task_cls.name == "backup"
+        assert task_cls.description == "Local explicit backup command"
+        assert task_cls.__name__ == "BackupCommandTask"
+
     def test_invalid_drop_in_raises(self, tasks_dir: Path) -> None:
         code = "raise ValueError('bad module')"
         (tasks_dir / "bad_task.py").write_text(code)

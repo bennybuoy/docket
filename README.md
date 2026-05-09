@@ -473,12 +473,14 @@ cancellation, completion hooks, and task discovery.
 ### `backup`
 
 Syncs a local directory to a remote destination using **rclone** (default) or
-**rsync**. It can still wrap **hbackup** through `tool: hbackup`, but the
-preferred Hermes/OpenClaw launch path is the first-class `hbackup` task.
+**rsync**. It can also wrap **hbackup** through `tool: hbackup`, or create a
+`.tar.zst` archive and upload it to Google Drive with **gog** through
+`tool: gog`.
 
-Config keys: `source`, `remote`, `tool` (`rclone`, `rsync`, or `hbackup`),
-`extra_args`, `idle_timeout_seconds`, `hbackup_bin`, `hbackup_command`,
-`output`, and `excludes`.
+Config keys: `source`, `remote`, `tool` (`rclone`, `rsync`, `hbackup`, or
+`gog`), `extra_args`, `idle_timeout_seconds`, `hbackup_bin`,
+`hbackup_command`, `output`, `excludes`, `gog_bin`, `account`, `parent`,
+`archive_name`, and `mime_type`.
 
 ```yaml
 tasks:
@@ -518,7 +520,26 @@ tasks:
 ```
 
 `docket run backup --dry-run` maps to `hbackup backup --dry-run`.
-For new installs, prefer `docket run hbackup`.
+For first-class hbackup orchestration, use `docket run hbackup`.
+
+Google Drive upload with `gog` backend:
+
+```yaml
+tasks:
+  backup:
+    tool: gog
+    source: /home/openclaw/.openclaw
+    account: user@example.com
+    parent: YOUR_DRIVE_FOLDER_ID  # Drive folder ID
+    archive_name: openclaw-backup.tar.zst
+    idle_timeout_seconds: 1800
+    required_env: [GOG_KEYRING_PASSWORD]
+```
+
+`tool: gog` creates a temporary `tar --zstd` archive from `source`, then runs
+`gog drive upload --json --no-input --name <archive_name> --parent <parent>`.
+It preserves Docket's run history, async receipts, hooks, dry-run preview, and
+activity-based idle-timeout behaviour.
 
 ### `health-check`
 

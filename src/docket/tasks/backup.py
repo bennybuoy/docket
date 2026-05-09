@@ -1,14 +1,17 @@
-"""Backup task: generic rclone/rsync backup wrapper."""
+"""Backup task: generic rclone/rsync/hbackup/gog backup wrapper."""
 
 from __future__ import annotations
 
+import json
 import queue
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from docket.task import BaseTask, TaskResult
@@ -29,12 +32,12 @@ class CommandResult:
 
 
 class BackupTask(BaseTask):
-    """Sync data using rclone, rsync, or hbackup.
+    """Sync data using rclone/rsync, or archive/upload with hbackup/gog.
 
     Config keys:
         source: Local directory path (default: /data/backup).
         remote: Remote destination (default: remote:backup).
-        tool:   'rclone' (default), 'rsync', or 'hbackup'.
+        tool:   'rclone' (default), 'rsync', 'hbackup', or 'gog'.
         extra_args: Additional CLI arguments for the backup tool.
         idle_timeout_seconds: Kill the command if it produces no output for
             this many seconds. Set to 0 or null to disable. Defaults to 1800.
@@ -42,20 +45,30 @@ class BackupTask(BaseTask):
         hbackup_command: 'backup' (default) or 'auto'.
         output: Optional hbackup archive path.
         excludes: Optional hbackup exclude patterns.
+        gog_bin: Optional gog binary path/name.
+        account: Optional Google account email for gog.
+        parent: Optional Google Drive folder ID for gog uploads.
+        archive_name: Optional archive filename for gog uploads.
+        mime_type: Optional MIME type for gog uploads.
     """
 
     name = "backup"
-    description = "Sync local folder or agent state using rclone, rsync, or hbackup"
+    description = "Sync local folder or agent state using rclone, rsync, hbackup, or gog"
     inputs = {
         "source": "Local directory path to back up",
         "remote": "Remote destination for rclone or rsync",
-        "tool": "Backup tool: rclone, rsync, or hbackup",
+        "tool": "Backup tool: rclone, rsync, hbackup, or gog",
         "extra_args": "Additional command-line arguments for the backup tool",
         "idle_timeout_seconds": "Maximum seconds without output before killing the job",
         "hbackup_bin": "hbackup executable path or command name",
         "hbackup_command": "hbackup subcommand for real runs: backup or auto",
         "output": "Archive path for hbackup backup output",
         "excludes": "hbackup exclude patterns",
+        "gog_bin": "gog executable path or command name",
+        "account": "Google account email for gog",
+        "parent": "Google Drive folder ID for gog uploads",
+        "archive_name": "Archive filename for gog uploads",
+        "mime_type": "MIME type for gog uploads",
     }
     outputs = {
         "stdout": "Captured backup tool stdout",
@@ -63,6 +76,7 @@ class BackupTask(BaseTask):
         "timed_out": "True when the backup was killed after idle timeout",
         "archive_path": "Archive path reported by hbackup",
         "file_count": "Number of files reported by hbackup",
+        "uploaded_file_id": "Google Drive file id reported by gog",
     }
     network = True
 
@@ -91,6 +105,8 @@ class BackupTask(BaseTask):
             )
         elif tool == "hbackup":
             return self._run_hbackup(config, dry=False, idle_timeout=idle_timeout)
+        elif tool == "gog":
+            return self._run_gog(config, source, dry=False, idle_timeout=idle_timeout)
         else:
             return TaskResult(ok=False, summary=f"Unknown backup tool: {tool}")
 
@@ -119,6 +135,8 @@ class BackupTask(BaseTask):
             )
         elif tool == "hbackup":
             return self._run_hbackup(config, dry=True, idle_timeout=idle_timeout)
+        elif tool == "gog":
+            return self._run_gog(config, source, dry=True, idle_timeout=idle_timeout)
         else:
             return TaskResult(
                 ok=False,
@@ -216,6 +234,119 @@ class BackupTask(BaseTask):
             )
         return TaskResult(ok=True, summary=summary, details=details, dry_run=dry)
 
+    def _run_gog(
+        self,
+        config: dict[str, Any],
+        source: str,
+        dry: bool,
+        idle_timeout: float | None,
+    ) -> TaskResult:
+        gog_bin = config.get("gog_bin", "gog")
+        if not shutil.which(gog_bin):
+            return TaskResult(ok=False, summary="gog not found on PATH", dry_run=dry)
+
+        source_path = Path(source).expanduser()
+        archive_name = str(config.get("archive_name") or f"{source_path.name}.tar.zst")
+        parent = config.get("parent") or config.get("remote")
+        account = config.get("account")
+        mime_type = str(config.get("mime_type") or "application/zstd")
+        extra_args = config.get("extra_args", [])
+
+        if dry:
+            if not source_path.exists():
+                return TaskResult(
+                    ok=False,
+                    summary=f"Source does not exist: {source}",
+                    details={"source": source},
+                    dry_run=True,
+                )
+            upload_cmd = _gog_upload_command(
+                gog_bin,
+                f"/tmp/{archive_name}",
+                archive_name=archive_name,
+                parent=parent,
+                account=account,
+                mime_type=mime_type,
+                dry=True,
+                extra_args=extra_args,
+            )
+            return TaskResult(
+                ok=True,
+                summary=f"Would archive {source} and upload with gog drive upload",
+                details={
+                    "backend": "gog",
+                    "source": source,
+                    "archive_name": archive_name,
+                    "parent": parent,
+                    "account": account,
+                    "upload_command": upload_cmd,
+                },
+                dry_run=True,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="docket-backup-") as tmp:
+            archive_path = str(Path(tmp) / archive_name)
+            tar_cmd = [
+                "tar",
+                "--zstd",
+                "-cf",
+                archive_path,
+                "-C",
+                str(source_path.parent),
+                source_path.name,
+            ]
+            tar_result = _run_command(tar_cmd, idle_timeout=idle_timeout)
+            if tar_result.timed_out:
+                return _timeout_result("gog backup archive creation", tar_result, idle_timeout, dry)
+            if tar_result.returncode != 0:
+                return TaskResult(
+                    ok=False,
+                    summary=f"gog backup archive creation failed (exit {tar_result.returncode})",
+                    details={
+                        "stdout": tar_result.stdout,
+                        "stderr": tar_result.stderr,
+                        "command": tar_cmd,
+                    },
+                )
+
+            upload_cmd = _gog_upload_command(
+                gog_bin,
+                archive_path,
+                archive_name=archive_name,
+                parent=parent,
+                account=account,
+                mime_type=mime_type,
+                dry=False,
+                extra_args=extra_args,
+            )
+            upload_result = _run_command(upload_cmd, idle_timeout=idle_timeout)
+            details = {
+                "backend": "gog",
+                "source": source,
+                "archive_path": archive_path,
+                "archive_name": archive_name,
+                "parent": parent,
+                "account": account,
+                "stdout": upload_result.stdout,
+                "stderr": upload_result.stderr,
+            }
+            file_id = _extract_gog_file_id(upload_result.stdout)
+            if file_id:
+                details["uploaded_file_id"] = file_id
+            if upload_result.timed_out:
+                return _timeout_result("gog drive upload", upload_result, idle_timeout, dry)
+            if upload_result.returncode != 0:
+                return TaskResult(
+                    ok=False,
+                    summary=f"gog drive upload failed (exit {upload_result.returncode})",
+                    details=details,
+                )
+            return TaskResult(
+                ok=True,
+                summary=f"Uploaded gog backup archive {archive_name}",
+                details=details,
+            )
+
     def _run_rsync(
         self,
         source: str,
@@ -268,6 +399,50 @@ def _idle_timeout(config: dict[str, Any]) -> float | None:
     except (TypeError, ValueError):
         return DEFAULT_IDLE_TIMEOUT_SECONDS
     return value if value > 0 else None
+
+
+def _gog_upload_command(
+    gog_bin: str,
+    archive_path: str,
+    *,
+    archive_name: str,
+    parent: str | None,
+    account: str | None,
+    mime_type: str,
+    dry: bool,
+    extra_args: list[str],
+) -> list[str]:
+    cmd = [gog_bin]
+    if account:
+        cmd.extend(["--account", account])
+    cmd.extend(["drive", "upload", archive_path, "--json", "--no-input", "--name", archive_name])
+    if parent:
+        cmd.extend(["--parent", parent])
+    if mime_type:
+        cmd.extend(["--mime-type", mime_type])
+    if dry:
+        cmd.append("--dry-run")
+    cmd.extend(extra_args)
+    return cmd
+
+
+def _extract_gog_file_id(stdout: str) -> str | None:
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(payload, dict):
+        for key in ("id", "fileId", "file_id"):
+            value = payload.get(key)
+            if isinstance(value, str) and value:
+                return value
+        result = payload.get("result") or payload.get("file")
+        if isinstance(result, dict):
+            for key in ("id", "fileId", "file_id"):
+                value = result.get(key)
+                if isinstance(value, str) and value:
+                    return value
+    return None
 
 
 def _run_command(cmd: list[str], idle_timeout: float | None) -> CommandResult:

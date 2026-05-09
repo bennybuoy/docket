@@ -181,6 +181,63 @@ class TestBackupTask:
         assert not result.ok
         assert "hbackup" in result.summary.lower()
 
+    @patch("docket.tasks.backup.Path.exists", return_value=True)
+    @patch("docket.tasks.backup.shutil.which", return_value="/home/user/.local/bin/gog")
+    def test_gog_dry_run_builds_upload_command(
+        self, mock_which: MagicMock, mock_exists: MagicMock
+    ) -> None:
+        task = BackupTask()
+        result = task.dry_run(
+            {
+                "tool": "gog",
+                "source": "/home/user/.openclaw",
+                "account": "ben@example.test",
+                "parent": "folder123",
+                "archive_name": "openclaw.tar.zst",
+            }
+        )
+        assert result.ok
+        assert result.dry_run
+        assert result.details["backend"] == "gog"
+        cmd = result.details["upload_command"]
+        assert cmd[:3] == ["gog", "--account", "ben@example.test"]
+        assert "drive" in cmd
+        assert "upload" in cmd
+        assert "--parent" in cmd
+        assert "folder123" in cmd
+        assert "--dry-run" in cmd
+
+    @patch("docket.tasks.backup.tempfile.TemporaryDirectory")
+    @patch("docket.tasks.backup.shutil.which", return_value="/home/user/.local/bin/gog")
+    @patch("docket.tasks.backup._run_command")
+    def test_gog_run_archives_then_uploads(
+        self, mock_run: MagicMock, mock_which: MagicMock, mock_tmp: MagicMock
+    ) -> None:
+        mock_tmp.return_value.__enter__.return_value = "/tmp/docket-test"
+        mock_run.side_effect = [
+            CommandResult(returncode=0, stdout="", stderr=""),
+            CommandResult(returncode=0, stdout='{"id":"file123"}', stderr=""),
+        ]
+        task = BackupTask()
+        result = task.run(
+            {
+                "tool": "gog",
+                "source": "/home/user/.openclaw",
+                "account": "ben@example.test",
+                "parent": "folder123",
+                "archive_name": "openclaw.tar.zst",
+            }
+        )
+        assert result.ok
+        assert result.details["backend"] == "gog"
+        assert result.details["uploaded_file_id"] == "file123"
+        tar_cmd = mock_run.call_args_list[0].args[0]
+        upload_cmd = mock_run.call_args_list[1].args[0]
+        assert tar_cmd[:3] == ["tar", "--zstd", "-cf"]
+        assert upload_cmd[:3] == ["gog", "--account", "ben@example.test"]
+        assert "--parent" in upload_cmd
+        assert "folder123" in upload_cmd
+
     @patch("docket.tasks.backup.shutil.which", return_value="/usr/bin/rclone")
     @patch("docket.tasks.backup._run_command")
     def test_idle_timeout_passed_from_config(

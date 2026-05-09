@@ -25,12 +25,15 @@ class RegistryError(Exception):
 class Registry:
     """Discover and instantiate task plugins.
 
-    Tasks come from two sources:
+    Tasks come from three sources:
       1. Entry points in the ``docket.tasks`` group (pip-installable packages).
       2. Python files dropped into the ``tasks_dir`` (``~/.docket/tasks/``).
+      3. Config-defined ``type: command`` tasks.
 
-    Entry points take priority — if both sources register the same task name,
-    the entry point version wins.
+    Config-defined command tasks take priority because they are explicit local
+    configuration. Entry points take priority over drop-in files — if both
+    lower-priority sources register the same task name, the entry point version
+    wins.
     """
 
     def __init__(
@@ -62,10 +65,10 @@ class Registry:
         for task_cls in self._scan_entry_points():
             tasks[task_cls.name] = task_cls
 
-        # 3. Config-defined command tasks.
+        # 3. Config-defined command tasks (highest priority — explicit config wins).
         for task_name, task_config in sorted(self._task_configs.items()):
             if isinstance(task_config, dict) and task_config.get("type") == "command":
-                tasks.setdefault(task_name, make_command_task_class(task_name, task_config))
+                tasks[task_name] = make_command_task_class(task_name, task_config)
 
         self._cache = tasks
         return tasks

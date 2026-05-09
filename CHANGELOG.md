@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `backup` now supports `tool: gog`, which creates a temporary `.tar.zst` archive
+  from `source` and uploads it with `gog drive upload` while preserving Docket's
+  dry-run, run history, async, hook, and idle-timeout behaviour.
+
+### Fixed
+- Config-defined `type: command` tasks now override built-in/entry-point tasks
+  with the same name. Explicit local config should win over packaged defaults.
+
 ## [0.1.0] - 2026-04-26
 
 ### Added
