@@ -44,7 +44,7 @@ class BackupTask(BaseTask):
         hbackup_bin: Optional hbackup binary path/name.
         hbackup_command: 'backup' (default) or 'auto'.
         output: Optional hbackup archive path.
-        excludes: Optional hbackup exclude patterns.
+        excludes: Optional hbackup/gog tar exclude patterns.
         gog_bin: Optional gog binary path/name.
         account: Optional Google account email for gog.
         parent: Optional Google Drive folder ID for gog uploads.
@@ -63,7 +63,7 @@ class BackupTask(BaseTask):
         "hbackup_bin": "hbackup executable path or command name",
         "hbackup_command": "hbackup subcommand for real runs: backup or auto",
         "output": "Archive path for hbackup backup output",
-        "excludes": "hbackup exclude patterns",
+        "excludes": "Exclude patterns for hbackup/gog tar archives",
         "gog_bin": "gog executable path or command name",
         "account": "Google account email for gog",
         "parent": "Google Drive folder ID for gog uploads",
@@ -251,6 +251,7 @@ class BackupTask(BaseTask):
         account = config.get("account")
         mime_type = str(config.get("mime_type") or "application/zstd")
         extra_args = config.get("extra_args", [])
+        excludes = config.get("excludes", [])
 
         if dry:
             if not source_path.exists():
@@ -279,6 +280,7 @@ class BackupTask(BaseTask):
                     "archive_name": archive_name,
                     "parent": parent,
                     "account": account,
+                    "excludes": excludes,
                     "upload_command": upload_cmd,
                 },
                 dry_run=True,
@@ -291,10 +293,16 @@ class BackupTask(BaseTask):
                 "--zstd",
                 "-cf",
                 archive_path,
-                "-C",
-                str(source_path.parent),
-                source_path.name,
             ]
+            for pattern in excludes:
+                tar_cmd.extend(["--exclude", pattern])
+            tar_cmd.extend(
+                [
+                    "-C",
+                    str(source_path.parent),
+                    source_path.name,
+                ]
+            )
             tar_result = _run_command(tar_cmd, idle_timeout=idle_timeout)
             if tar_result.timed_out:
                 return _timeout_result("gog backup archive creation", tar_result, idle_timeout, dry)
@@ -327,6 +335,7 @@ class BackupTask(BaseTask):
                 "archive_name": archive_name,
                 "parent": parent,
                 "account": account,
+                "excludes": excludes,
                 "stdout": upload_result.stdout,
                 "stderr": upload_result.stderr,
             }

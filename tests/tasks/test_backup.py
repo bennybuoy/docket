@@ -194,11 +194,16 @@ class TestBackupTask:
                 "account": "ben@example.test",
                 "parent": "folder123",
                 "archive_name": "openclaw.tar.zst",
+                "excludes": [".openclaw/workspace-strategist", ".openclaw/github-backup"],
             }
         )
         assert result.ok
         assert result.dry_run
         assert result.details["backend"] == "gog"
+        assert result.details["excludes"] == [
+            ".openclaw/workspace-strategist",
+            ".openclaw/github-backup",
+        ]
         cmd = result.details["upload_command"]
         assert cmd[:3] == ["gog", "--account", "ben@example.test"]
         assert "drive" in cmd
@@ -226,14 +231,23 @@ class TestBackupTask:
                 "account": "ben@example.test",
                 "parent": "folder123",
                 "archive_name": "openclaw.tar.zst",
+                "excludes": [".openclaw/workspace-strategist", ".openclaw/github-backup"],
             }
         )
         assert result.ok
         assert result.details["backend"] == "gog"
+        assert result.details["excludes"] == [
+            ".openclaw/workspace-strategist",
+            ".openclaw/github-backup",
+        ]
         assert result.details["uploaded_file_id"] == "file123"
         tar_cmd = mock_run.call_args_list[0].args[0]
         upload_cmd = mock_run.call_args_list[1].args[0]
         assert tar_cmd[:3] == ["tar", "--zstd", "-cf"]
+        assert "--exclude" in tar_cmd
+        assert ".openclaw/workspace-strategist" in tar_cmd
+        assert ".openclaw/github-backup" in tar_cmd
+        assert tar_cmd[-3:] == ["-C", "/home/user", ".openclaw"]
         assert upload_cmd[:3] == ["gog", "--account", "ben@example.test"]
         assert "--parent" in upload_cmd
         assert "folder123" in upload_cmd

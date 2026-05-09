@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `backup` now supports `tool: gog`, which creates a temporary `.tar.zst` archive
-  from `source` and uploads it with `gog drive upload` while preserving Docket's
-  dry-run, run history, async, hook, and idle-timeout behaviour.
+  from `source`, honors `excludes` via `tar --exclude`, and uploads it with
+  `gog drive upload` while preserving Docket's dry-run, run history, async,
+  hook, and idle-timeout behaviour.
 
 ### Fixed
 - Config-defined `type: command` tasks now override built-in/entry-point tasks

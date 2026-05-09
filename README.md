@@ -532,12 +532,19 @@ tasks:
     account: user@example.com
     parent: YOUR_DRIVE_FOLDER_ID  # Drive folder ID
     archive_name: openclaw-backup.tar.zst
+    excludes:
+      - .openclaw/workspace-*
+      - .openclaw/github-backup
+      - .openclaw/cache
     idle_timeout_seconds: 1800
     required_env: [GOG_KEYRING_PASSWORD]
 ```
 
 `tool: gog` creates a temporary `tar --zstd` archive from `source`, then runs
 `gog drive upload --json --no-input --name <archive_name> --parent <parent>`.
+`excludes` are passed to `tar --exclude`, so patterns should be written relative
+to the parent of `source` (for example `.openclaw/workspace-*` when
+`source: /home/openclaw/.openclaw`).
 It preserves Docket's run history, async receipts, hooks, dry-run preview, and
 activity-based idle-timeout behaviour.
 
