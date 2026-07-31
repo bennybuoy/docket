@@ -96,8 +96,39 @@ def run_task_async(
     return _check_run_payload(payload)
 
 
-def preview_task(task_name: str, *, inputs: dict[str, Any] | None = None) -> dict[str, Any]:
-    return _wrap(lambda: core.preview_task(task_name, inputs=inputs))
+def preview_task(
+    task_name: str,
+    *,
+    inputs: dict[str, Any] | None = None,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    caller_context = {"interface": "python", **(context or {})}
+    return _wrap(
+        lambda: core.preview_task(
+            task_name,
+            inputs=inputs,
+            caller_context=caller_context,
+        )
+    )
+
+
+def preview_status(preview_id: str) -> dict[str, Any]:
+    return _wrap(lambda: core.preview_status(preview_id))
+
+
+def approve_preview_as_agent(
+    preview_id: str,
+    *,
+    approver_id: str,
+    reason: str,
+) -> dict[str, Any]:
+    return _wrap(
+        lambda: core.approve_task_preview_as_agent(
+            preview_id,
+            approver_id=approver_id,
+            reason=reason,
+        )
+    )
 
 
 def execute_task(

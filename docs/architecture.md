@@ -18,6 +18,8 @@ interface-independent.
   policy gates, history, logs, events, receipts, hooks, cancellation, and
   agent-safe output.
 - `policy.py`: resolved effect evaluation and stable approval bindings.
+- `approvals.py`: delegated approver scopes, requester separation, and
+  short-lived HMAC approval signatures.
 - `receipts.py`: provenance payloads, artifact checksums, and verification.
 - `events.py`, `wake.py`: lifecycle envelopes and escalation-only wake delivery.
 - `state.py`: SQLite latest state, immutable run history, previews, one-use

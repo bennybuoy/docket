@@ -30,7 +30,9 @@ docket --json preview hermes-bounded-restart \
 
 For restart, policy should constrain `allowed_services`, allow the privilege
 effect only for the dedicated execution profile, require approval at high risk,
-and enforce preview. MCP never provides the approval operation.
+and enforce preview. A separate delegated approver can approve only this task
+and service; see the [Hermes integration](integrations/hermes.md). Keep critical,
+novel, credential-changing, and scope-changing operations human-approved.
 
 The archive rehearsal never extracts. Configuration diff reports structural
 paths only, which avoids returning changed credential values. Commands use

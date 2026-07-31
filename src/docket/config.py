@@ -9,6 +9,7 @@ from typing import Any
 import yaml
 
 from docket.packages import PackageError, installed_task_configs
+from docket.policy import KNOWN_EFFECT_TYPES, RISK_ORDER
 from docket.schema import SchemaError, check_json_schema
 
 DEFAULT_CONFIG_DIR = Path.home() / ".docket"
@@ -199,6 +200,8 @@ def validate_config(config: dict[str, Any]) -> None:
         _require_str(config, "packages_dir", context="config")
     if "policy" in config:
         _validate_policy_config(config["policy"])
+    if "approvals" in config:
+        _validate_approvals_config(config["approvals"])
     if "receipts" in config:
         receipts = config["receipts"]
         if not isinstance(receipts, dict):
@@ -282,6 +285,96 @@ def _validate_policy_config(policy: Any) -> None:
             raise ConfigError(
                 "config policy key 'resource_limits' must map names to non-negative numbers"
             )
+
+
+def _validate_approvals_config(approvals: Any) -> None:
+    """Validate fail-closed delegated approver scopes."""
+    if not isinstance(approvals, dict):
+        raise ConfigError("Config key 'approvals' must be a mapping")
+    context = "config approvals"
+    for key in ("require_distinct_principal", "require_requester_principal"):
+        if key in approvals:
+            _require_bool(approvals, key, context=context)
+    approvers = approvals.get("approvers")
+    if not isinstance(approvers, dict) or not approvers:
+        raise ConfigError("config approvals key 'approvers' must be a non-empty mapping")
+
+    scoped_constraints = {
+        "network": "allowed_network_domains",
+        "filesystem": "allowed_filesystem_roots",
+        "process": "allowed_processes",
+        "service": "allowed_services",
+        "credential": "allowed_credentials",
+        "cost": "max_cost",
+        "duration": "max_duration_seconds",
+        "concurrency": "max_concurrency",
+        "cooldown": "min_cooldown_seconds",
+        "resource": "resource_limits",
+    }
+    for approver_id, scope in approvers.items():
+        approver_context = f"config approver '{approver_id}'"
+        if not isinstance(approver_id, str) or not approver_id.strip():
+            raise ConfigError("Approver names must be non-empty strings")
+        if not isinstance(scope, dict):
+            raise ConfigError(f"{approver_context} must be a mapping")
+        for key in ("signing_key_env",):
+            _require_str(scope, key, context=approver_context, allow_empty=False)
+        for key in ("tasks", "allowed_effect_types"):
+            _require_str_list(scope, key, context=approver_context)
+            if not scope[key] or any(not item.strip() for item in scope[key]):
+                raise ConfigError(f"{approver_context} key '{key}' must not be empty")
+        unknown_types = sorted(set(scope["allowed_effect_types"]) - KNOWN_EFFECT_TYPES)
+        if unknown_types:
+            raise ConfigError(
+                f"{approver_context} has unknown effect types: {', '.join(unknown_types)}"
+            )
+        max_risk = scope.get("max_risk")
+        if not isinstance(max_risk, str) or max_risk not in RISK_ORDER:
+            raise ConfigError(f"{approver_context} key 'max_risk' must be a risk level")
+        if "allow_privilege" in scope:
+            _require_bool(scope, "allow_privilege", context=approver_context)
+        if "privilege" in scope["allowed_effect_types"] and not scope.get(
+            "allow_privilege", False
+        ):
+            raise ConfigError(
+                f"{approver_context} must set allow_privilege when allowing privilege effects"
+            )
+        for effect_type, key in scoped_constraints.items():
+            if effect_type in scope["allowed_effect_types"] and key not in scope:
+                raise ConfigError(
+                    f"{approver_context} must define '{key}' when allowing {effect_type} effects"
+                )
+        for key in (
+            "allowed_network_domains",
+            "allowed_filesystem_roots",
+            "allowed_processes",
+            "allowed_services",
+            "allowed_credentials",
+        ):
+            if key in scope:
+                _require_str_list(scope, key, context=approver_context)
+        for key in (
+            "max_cost",
+            "max_duration_seconds",
+            "max_concurrency",
+            "min_cooldown_seconds",
+            "approval_ttl_seconds",
+        ):
+            if key in scope:
+                _require_positive_number(scope, key, context=approver_context)
+        if "resource_limits" in scope:
+            limits = scope["resource_limits"]
+            if not isinstance(limits, dict) or not all(
+                isinstance(name, str)
+                and isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and value >= 0
+                for name, value in limits.items()
+            ):
+                raise ConfigError(
+                    f"{approver_context} key 'resource_limits' must map names to "
+                    "non-negative numbers"
+                )
 
 
 def _validate_task_config(task_name: str, config: dict[str, Any]) -> None:

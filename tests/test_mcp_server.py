@@ -86,7 +86,7 @@ def test_run_tool_forwards_typed_inputs(monkeypatch) -> None:
         "dry_run": False,
         "inputs": {"limit": 2},
         "preview_id": None,
-        "context": {"interface": "mcp"},
+        "context": {"interface": "mcp", "caller_id": "mcp:anonymous"},
     }
 
 
@@ -141,6 +141,20 @@ def test_destructive_task_requires_server_side_opt_in(monkeypatch) -> None:
 
     monkeypatch.setenv("DOCKET_MCP_ALLOW_DESTRUCTIVE", "true")
     mcp_server._check_destructive("danger", dry_run=False)
+
+
+def test_exact_execute_also_requires_destructive_opt_in(monkeypatch) -> None:
+    monkeypatch.delenv("DOCKET_MCP_ALLOW_DESTRUCTIVE", raising=False)
+    monkeypatch.setattr(mcp_server.api, "describe_task", lambda _name: {"destructive": True})
+    monkeypatch.setattr(
+        mcp_server.api,
+        "execute_task",
+        lambda *_args, **_kwargs: pytest.fail("execution must remain blocked"),
+    )
+
+    result = _tools()["docket_execute_task"].fn("danger", "preview-1")
+
+    assert result["status"] == "destructive_blocked"
 
 
 def test_mcp_stdio_initialize_list_and_call(tmp_path: Path) -> None:

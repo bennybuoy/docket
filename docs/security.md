@@ -38,6 +38,20 @@ These controls reduce accidental and model-driven risk; they do not turn
 arbitrary task code or shell commands into safe code.
 
 Policy evaluation happens before the legacy force-controlled guards. Force can
-therefore never bypass a policy deny, required preview, or approval. Approval is
-available only through the local operator CLI/core control plane; MCP and the
-agent-facing Python API can preview and execute but cannot self-approve.
+therefore never bypass a policy deny, required preview, or approval.
+
+There are two approval paths. Human approval stays on the local CLI. Delegated
+agent approval is available only on a separately launched `approve` MCP profile
+whose identity is fixed by `--approver-id`; that profile has no execution tools.
+The recommended worker profile is `execute-strict`, whose identity is fixed by
+`--principal`; caller-supplied context cannot override it, and it has no approval,
+raw-run, async-run, or cancellation tools. Signed agent approvals bind the exact
+requester, approver scope, preview, reason, and expiry and are reverified at
+execution.
+
+Tool separation is not an OS sandbox. Keep the approver HMAC key out of the
+worker environment and prevent worker agents from editing the configuration or
+state database, invoking the operator CLI, or launching a new approver process.
+Use distinct service accounts or a locked-down launcher when the agents are not
+equally trusted. Keep human review for critical risk, novel effect classes,
+policy/config changes, credential rotation, and expansion of an approver scope.

@@ -603,8 +603,14 @@ def run(
 @cli.command("preview")
 @click.argument("task_name")
 @click.option("--inputs", help="Invocation-time inputs as a JSON object.")
+@click.option("--context", help="Requester/session correlation as a JSON object.")
 @click.pass_context
-def preview(ctx: click.Context, task_name: str, inputs: str | None) -> None:
+def preview(
+    ctx: click.Context,
+    task_name: str,
+    inputs: str | None,
+    context: str | None,
+) -> None:
     """Preview exact effects and return an approval-bound preview ID."""
     json_mode = ctx.obj["json_mode"]
     try:
@@ -614,7 +620,17 @@ def preview(ctx: click.Context, task_name: str, inputs: str | None) -> None:
     if parsed is not None and not isinstance(parsed, dict):
         raise click.ClickException("--inputs must be a JSON object")
     try:
-        payload = core.preview_task(task_name, inputs=parsed)
+        parsed_context = json.loads(context) if context is not None else None
+    except json.JSONDecodeError as exc:
+        raise click.ClickException("--context must be valid JSON") from exc
+    if parsed_context is not None and not isinstance(parsed_context, dict):
+        raise click.ClickException("--context must be a JSON object")
+    try:
+        payload = core.preview_task(
+            task_name,
+            inputs=parsed,
+            caller_context={"interface": "cli", **(parsed_context or {})},
+        )
     except DocketError as exc:
         if json_mode and isinstance(exc.payload, dict):
             click.echo(json.dumps(exc.payload, indent=2, default=str))

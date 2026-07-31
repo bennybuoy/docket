@@ -8,12 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Delegated agent approvals with server-bound requester/approver principals,
+  exact task/risk/effect scopes, short-lived HMAC-signed approval bindings, and
+  requester-only execution.
+- Separate MCP `execute-strict` and `approve` profiles so worker agents cannot
+  approve and approver agents cannot execute, run asynchronously, or cancel.
 - `backup` now supports `tool: gog`, which creates a temporary `.tar.zst` archive
   from `source`, honors `excludes` via `tar --exclude`, and uploads it with
   `gog drive upload` while preserving Docket's dry-run, run history, async,
   hook, and idle-timeout behaviour.
 
 ### Fixed
+- Exact-preview MCP execution now honors the destructive-task server opt-in in
+  the same way as raw MCP execution.
 - Config-defined `type: command` tasks now override built-in/entry-point tasks
   with the same name. Explicit local config should win over packaged defaults.
 

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from docket import __version__
+from docket.approvals import ApprovalError, create_agent_approval, verify_agent_approval
 from docket.config import ConfigError, get_task_config, load_config
 from docket.events import lifecycle_event
 from docket.hooks import Hooks
@@ -1310,6 +1311,8 @@ def preview_task(
     task_name: str,
     *,
     inputs: dict[str, Any] | None = None,
+    caller_context: dict[str, Any] | None = None,
+    requester_identity_bound: bool = False,
 ) -> dict[str, Any]:
     """Create a deterministic, expiring effect plan for a typed invocation."""
     config = _config()
@@ -1389,6 +1392,10 @@ def preview_task(
         "dry_run": True,
         "exit_code": result.exit_code,
     }
+    requester = {
+        **normalize_context(caller_context),
+        "identity_bound": bool(requester_identity_bound),
+    }
     with StateStore(config["state_dir"]) as state:
         preview = state.create_preview(
             task_name=task_name,
@@ -1402,6 +1409,7 @@ def preview_task(
             inputs=safe_inputs,
             effects=safe_effects,
             preview_result=preview_result,
+            requester=requester,
             expires_at=expires_at,
         )
     return {
@@ -1414,6 +1422,7 @@ def preview_task(
         "expires_at": preview["expires_at"],
         "inputs": safe_inputs,
         "effects": safe_effects,
+        "requester": requester,
         "policy": policy_decision,
         "approval_required": policy_decision["decision"] == "approval_required",
         "preview": preview_result,
@@ -1446,6 +1455,71 @@ def approve_task_preview(preview_id: str, *, approved_by: str) -> dict[str, Any]
     )
 
 
+def preview_status(preview_id: str) -> dict[str, Any]:
+    """Return the safe exact preview needed by an isolated approver."""
+    config = _config()
+    with StateStore(config["state_dir"]) as state:
+        preview = state.get_preview(preview_id)
+    if preview is None:
+        raise DocketError(f"Preview '{preview_id}' was not found")
+    return sanitize_with_config(preview, config)
+
+
+def approve_task_preview_as_agent(
+    preview_id: str,
+    *,
+    approver_id: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Approve an exact preview under a configured, signed agent scope."""
+    config = _config()
+    try:
+        with StateStore(config["state_dir"]) as state:
+            preview = state.get_preview(preview_id)
+            if preview is None:
+                raise StateError(f"Unknown preview_id: {preview_id}")
+            if preview["policy_decision"] != "approval_required":
+                raise ApprovalError("Delegated approval is only valid when policy requires it")
+            safe_reason = sanitize_with_config(reason, config)
+            if not isinstance(safe_reason, str):
+                raise ApprovalError("Delegated approval reason must be a string")
+            approval = create_agent_approval(
+                preview,
+                config=config,
+                approver_id=approver_id,
+                reason=safe_reason,
+            )
+            preview = state.approve_preview_as_agent(
+                preview_id,
+                approved_by=approver_id,
+                approval=approval,
+            )
+    except (ApprovalError, StateError, KeyError, TypeError, ValueError) as exc:
+        raise DocketError(str(exc)) from exc
+    return sanitize_with_config(
+        {
+            "ok": True,
+            "status": "approved",
+            "preview_id": preview_id,
+            "task": preview["task_name"],
+            "approval_kind": "agent",
+            "approved_at": preview["approved_at"],
+            "approved_by": preview["approved_by"],
+            "approval_reason": preview["approval_reason"],
+            "approval_expires_at": preview["approval_expires_at"],
+            "approval_contract_version": preview["approval_contract_version"],
+            "approval_scope_hash": preview["approval_scope_hash"],
+            "approval_signature_algorithm": preview["approval_signature_algorithm"],
+            "approval_signature": preview["approval_signature"],
+            "requester": preview["requester"],
+            "contract_version": preview["contract_version"],
+            "task_version": preview["task_version"],
+            "exit_code": 0,
+        },
+        config,
+    )
+
+
 def _authorize_execution(
     *,
     state: StateStore,
@@ -1457,6 +1531,7 @@ def _authorize_execution(
     effective_config: dict[str, Any],
     contract_fields: dict[str, str],
     preview_id: str | None,
+    caller_context: dict[str, Any] | None,
 ) -> dict[str, Any]:
     try:
         effects = resolve_effects(
@@ -1535,13 +1610,34 @@ def _authorize_execution(
             task_name,
             contract_fields,
             code="approval_required",
-            message=f"Preview '{preview_id}' requires operator approval",
+            message=f"Preview '{preview_id}' requires approval",
         )
+    if preview.get("approval_kind") == "agent":
+        try:
+            verify_agent_approval(preview, config=config)
+        except (ApprovalError, KeyError, TypeError, ValueError) as exc:
+            raise _policy_failure(
+                task_name,
+                contract_fields,
+                code="agent_approval_invalid",
+                message=str(exc) or "Delegated approval is invalid",
+            ) from exc
+        requester_id = str((preview.get("requester") or {}).get("caller_id", "unknown"))
+        executor_id = str(normalize_context(caller_context).get("caller_id", "unknown"))
+        if executor_id != requester_id:
+            raise _policy_failure(
+                task_name,
+                contract_fields,
+                code="requester_mismatch",
+                message="Delegated approval may only be executed by its bound requester",
+            )
     state.mark_preview_used(preview_id)
     return {
         "preview_id": preview_id,
         "effects": sanitize_with_config(effects, effective_config),
         "policy": decision,
+        "approval_kind": preview.get("approval_kind") or "operator",
+        "approved_by": preview.get("approved_by"),
     }
 
 
@@ -1621,6 +1717,7 @@ def run_task(
                 effective_config=effective_config,
                 contract_fields=contract_fields,
                 preview_id=preview_id,
+                caller_context=caller_context,
             )
 
     if not existing_run_id:
@@ -1943,8 +2040,20 @@ def run_task(
                 if preview:
                     approval = {
                         "preview_id": preview["preview_id"],
+                        "kind": preview.get("approval_kind") or "operator",
                         "approved_at": preview["approved_at"],
                         "approved_by": preview["approved_by"],
+                        "reason": preview.get("approval_reason"),
+                        "approval_expires_at": preview.get("approval_expires_at"),
+                        "approval_contract_version": preview.get(
+                            "approval_contract_version"
+                        ),
+                        "scope_hash": preview.get("approval_scope_hash"),
+                        "signature_algorithm": preview.get(
+                            "approval_signature_algorithm"
+                        ),
+                        "signature": preview.get("approval_signature"),
+                        "requester": preview.get("requester"),
                         "expires_at": preview["expires_at"],
                     }
             receipt_payload = build_receipt_payload(

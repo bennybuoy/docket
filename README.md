@@ -210,13 +210,14 @@ python -m pip install "docket-cli[mcp]"
 docket-mcp --profile observe
 ```
 
-The default `observe` profile does not register preview, execution, async, or
-cancellation tools, so a client cannot call authority it was not granted. The
-explicit `--profile execute` profile adds those tools but never exposes approval
-or the CLI's `--force` bypass. Destructive execution is denied unless the server
-operator explicitly sets `DOCKET_MCP_ALLOW_DESTRUCTIVE=1`, and policy remains a
-separate fail-closed gate. Agent-facing MCP responses and errors are sanitized
-using the active Docket profile before they leave the process.
+The default `observe` profile has no mutating tools. `execute-strict` gives a
+server-bound worker principal only preview and exact execution; it omits
+approval, raw run, async run, and cancel. `approve` binds one configured
+approver and exposes preview inspection plus scoped signed approval, with no
+execution tools. The legacy `execute` profile keeps the broader tool set for
+compatibility. No MCP profile exposes the CLI's `--force` bypass. Destructive
+execution still needs the server-side `DOCKET_MCP_ALLOW_DESTRUCTIVE=1` opt-in,
+and policy remains a separate fail-closed gate.
 
 Hermes one-command setup:
 
@@ -296,9 +297,22 @@ policy:
   allowed_network_domains: [api.example.com]
   allowed_filesystem_roots: [/srv/agent-data]
   allowed_processes: [hbackup, systemctl]
-  allowed_services: [hermes]
+  allowed_services: [hermes.service]
   allowed_credentials: [BACKUP_TOKEN]
-  allow_privilege: false
+  allow_privilege: true             # only in a dedicated bounded-restart profile
+
+approvals:
+  require_distinct_principal: true
+  require_requester_principal: true
+  approvers:
+    agent:hermes-approver:
+      signing_key_env: DOCKET_HERMES_APPROVER_KEY  # key stays outside YAML
+      tasks: [hermes-bounded-restart]
+      max_risk: high
+      allowed_effect_types: [service, privilege]
+      allowed_services: [hermes.service]
+      allow_privilege: true
+      approval_ttl_seconds: 120
 
 receipts:
   signing_key_env: DOCKET_RECEIPT_SIGNING_KEY  # optional HMAC key; value is never stored
@@ -410,9 +424,12 @@ docket --json execute my-operation --preview-id <preview_id> \
 Approvals bind task/contract versions, policy version and hash, exact input and
 redacted-config hashes, resolved effects, and expiry. Changed, expired, failed,
 denied, unapproved, or previously used previews are rejected. `--force` cannot
-bypass this gate. MCP exposes preview and execute but deliberately does not
-expose approval; approval remains an operator-side control. See
-[Policy and approvals](docs/policy.md).
+bypass this gate. Human approval remains available through `docket approve`.
+For delegated agents, run a worker with `--profile execute-strict --principal
+agent:worker` and a different agent with `--profile approve --approver-id
+agent:approver`; scope and sign that approver in configuration. Never expose
+both servers or the approver key to the same untrusted agent. See [Policy and
+approvals](docs/policy.md).
 
 ### Provenance receipts
 

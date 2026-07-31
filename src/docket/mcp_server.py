@@ -26,7 +26,7 @@ def _redact_task_metadata(meta: dict[str, Any]) -> dict[str, Any]:
 def _safe_call(call: Callable[[], Any]) -> Any:
     try:
         return core.sanitize_for_agent(call())
-    except DocketAPIError as exc:
+    except (DocketAPIError, core.DocketError) as exc:
         if isinstance(exc.payload, dict):
             return core.sanitize_for_agent(exc.payload)
         return core.sanitize_for_agent(
@@ -67,7 +67,12 @@ def _check_destructive(task_name: str, dry_run: bool) -> None:
         )
 
 
-def _server(profile: str | None = None) -> Any:
+def _server(
+    profile: str | None = None,
+    *,
+    principal: str | None = None,
+    approver_id: str | None = None,
+) -> Any:
     try:
         from mcp.server import MCPServer
         from mcp_types import ToolAnnotations
@@ -75,16 +80,40 @@ def _server(profile: str | None = None) -> Any:
         raise RuntimeError("Install MCP support with: pip install docket[mcp]") from exc
 
     active_profile = profile or os.environ.get("DOCKET_MCP_PROFILE", "observe")
-    if active_profile not in {"observe", "execute"}:
-        raise ValueError("MCP profile must be 'observe' or 'execute'")
+    if active_profile not in {"observe", "execute", "execute-strict", "approve"}:
+        raise ValueError(
+            "MCP profile must be 'observe', 'execute', 'execute-strict', or 'approve'"
+        )
+    active_approver = approver_id or os.environ.get("DOCKET_MCP_APPROVER_ID")
+    active_principal = principal or os.environ.get("DOCKET_MCP_PRINCIPAL")
+    if active_profile == "execute-strict" and not active_principal:
+        raise ValueError("The execute-strict profile requires --principal")
+    if active_profile == "approve":
+        if not active_approver:
+            raise ValueError("The approve profile requires --approver-id")
+        if active_principal and active_principal != active_approver:
+            raise ValueError("Approve profile principal must match approver-id")
+        active_principal = active_approver
+    active_principal = active_principal or "mcp:anonymous"
+
+    def bound_context(context: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Apply trusted server identity after all caller-controlled context."""
+        return {
+            **(context or {}),
+            "interface": "mcp",
+            "caller_id": active_principal,
+        }
+
     server = MCPServer(
         "docket",
         instructions=(
             f"Deterministic, policy-aware Docket access ({active_profile} profile). "
             "Begin with docket_capabilities, then list and describe the task. "
-            "Never place credential values in inputs or context. In execute mode, "
-            "preview exact typed inputs, obtain approval out of band, execute the "
-            "unchanged preview, and verify its receipt. Do not retry a rejection by "
+            f"The server-bound principal is {active_principal}. Never place credential "
+            "values in inputs or context. Worker profiles preview exact typed inputs, "
+            "obtain approval through a separate approver, execute the unchanged preview, "
+            "and verify its receipt. The approve profile may inspect and approve but "
+            "cannot execute. Do not retry a rejection by "
             "changing inputs or bypassing policy. Resume events with after_cursor. "
             "When wakeAgent is false, finish without another reasoning turn."
         ),
@@ -119,7 +148,7 @@ def _server(profile: str | None = None) -> Any:
         """Run a Docket task synchronously."""
         def execute() -> dict[str, Any]:
             _check_destructive(task_name, dry_run)
-            caller_context = {"interface": "mcp", **(context or {})}
+            caller_context = bound_context(context)
             return api.run_task(
                 task_name,
                 dry_run=dry_run,
@@ -141,7 +170,7 @@ def _server(profile: str | None = None) -> Any:
         """Start a Docket task asynchronously."""
         def execute() -> dict[str, Any]:
             _check_destructive(task_name, dry_run)
-            caller_context = {"interface": "mcp", **(context or {})}
+            caller_context = bound_context(context)
             return api.run_task_async(
                 task_name,
                 dry_run=dry_run,
@@ -158,7 +187,31 @@ def _server(profile: str | None = None) -> Any:
         inputs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Preview exact effects and return an approval-bound preview ID."""
-        return _safe_call(lambda: api.preview_task(task_name, inputs=inputs))
+        return _safe_call(
+            lambda: core.preview_task(
+                task_name,
+                inputs=inputs,
+                caller_context=bound_context(),
+                requester_identity_bound=True,
+            )
+        )
+
+    @server.tool(annotations=read_only)
+    def docket_preview_status(preview_id: str) -> dict[str, Any]:
+        """Inspect an exact preview, including requester and approval state."""
+        return _safe_call(lambda: api.preview_status(preview_id))
+
+    @server.tool(annotations=planning)
+    def docket_approve_preview(preview_id: str, reason: str) -> dict[str, Any]:
+        """Approve one exact preview under this server's configured agent scope."""
+        assert active_approver is not None
+        return _safe_call(
+            lambda: api.approve_preview_as_agent(
+                preview_id,
+                approver_id=active_approver,
+                reason=reason,
+            )
+        )
 
     @server.tool(annotations=mutating)
     def docket_execute_task(
@@ -168,14 +221,16 @@ def _server(profile: str | None = None) -> Any:
         context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Execute an exact preview after policy approval, with no force bypass."""
-        return _safe_call(
-            lambda: api.execute_task(
+        def execute() -> dict[str, Any]:
+            _check_destructive(task_name, False)
+            return api.execute_task(
                 task_name,
                 preview_id=preview_id,
                 inputs=inputs,
-                context={"interface": "mcp", **(context or {})},
+                context=bound_context(context),
             )
-        )
+
+        return _safe_call(execute)
 
     @server.tool(annotations=read_only)
     def docket_receipt(receipt_or_run_id: str) -> dict[str, Any]:
@@ -246,14 +301,57 @@ def _server(profile: str | None = None) -> Any:
     @server.tool(annotations=read_only)
     def docket_capabilities() -> dict[str, Any]:
         """Return Docket agent-facing capabilities."""
-        return _safe_call(api.capabilities)
+        def describe_capabilities() -> dict[str, Any]:
+            payload = api.capabilities()
+            payload["mcp_authority"] = {
+                "profile": active_profile,
+                "principal": active_principal,
+                "server_bound_identity": True,
+                "can_preview": active_profile in {"execute", "execute-strict"},
+                "can_execute": active_profile in {"execute", "execute-strict"},
+                "can_approve": active_profile == "approve",
+                "can_raw_run": active_profile == "execute",
+                "can_cancel": active_profile == "execute",
+                "approver_id": active_approver if active_profile == "approve" else None,
+            }
+            return payload
+
+        return _safe_call(describe_capabilities)
 
     if active_profile == "observe":
         for tool_name in (
             "docket_run_task",
             "docket_run_task_async",
             "docket_preview_task",
+            "docket_preview_status",
+            "docket_approve_preview",
             "docket_execute_task",
+            "docket_cancel_run",
+        ):
+            server.remove_tool(tool_name)
+    elif active_profile in {"execute", "execute-strict"}:
+        server.remove_tool("docket_approve_preview")
+        server.remove_tool("docket_preview_status")
+        if active_profile == "execute-strict":
+            for tool_name in (
+                "docket_run_task",
+                "docket_run_task_async",
+                "docket_cancel_run",
+            ):
+                server.remove_tool(tool_name)
+    else:  # approve
+        for tool_name in (
+            "docket_run_task",
+            "docket_run_task_async",
+            "docket_preview_task",
+            "docket_execute_task",
+            "docket_receipt",
+            "docket_verify_receipt",
+            "docket_task_status",
+            "docket_task_runs",
+            "docket_wait_run",
+            "docket_run_logs",
+            "docket_run_events",
             "docket_cancel_run",
         ):
             server.remove_tool(tool_name)
@@ -267,10 +365,22 @@ def main(profile: str | None = None) -> None:
         parser = ArgumentParser(description="Run the Docket MCP stdio server")
         parser.add_argument(
             "--profile",
-            choices=("observe", "execute"),
+            choices=("observe", "execute", "execute-strict", "approve"),
             default=os.environ.get("DOCKET_MCP_PROFILE", "observe"),
         )
-        profile = parser.parse_args(sys.argv[1:]).profile
+        parser.add_argument("--principal", default=os.environ.get("DOCKET_MCP_PRINCIPAL"))
+        parser.add_argument(
+            "--approver-id",
+            default=os.environ.get("DOCKET_MCP_APPROVER_ID"),
+        )
+        args = parser.parse_args(sys.argv[1:])
+        profile = args.profile
+        _server(
+            profile,
+            principal=args.principal,
+            approver_id=args.approver_id,
+        ).run()
+        return
     _server(profile).run()
 
 

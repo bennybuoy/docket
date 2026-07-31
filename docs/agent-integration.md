@@ -40,15 +40,17 @@ For a policy-bound operation, use `preview` and retain the exact inputs:
 
 ```bash
 docket --json preview cleanup --inputs '{"target":"/srv/agent-data/old"}'
-# An operator approves the returned preview_id outside the agent interface.
+# A human or separately scoped approver approves the returned preview_id.
 docket --json execute cleanup --preview-id <preview_id> \
   --inputs '{"target":"/srv/agent-data/old"}'
 ```
 
 Do not retry with modified inputs or reuse a preview. Changed, expired, denied,
-unapproved, and consumed previews fail closed. In MCP use
-`docket_preview_task` then `docket_execute_task`; there is intentionally no MCP
-approval tool.
+unapproved, and consumed previews fail closed. In MCP, a worker on the
+`execute-strict` profile uses `docket_preview_task` then `docket_execute_task`.
+A separate `approve` profile can inspect that preview and call
+`docket_approve_preview`; the worker never receives that tool and the approver
+never receives execution tools. See [Policy and approvals](policy.md).
 
 Successful execution returns a provenance receipt. Preserve its `receipt_id`
 or the run ID and verify before trusting artifacts:

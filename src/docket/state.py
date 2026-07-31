@@ -77,10 +77,19 @@ CREATE TABLE IF NOT EXISTS task_previews (
     inputs           TEXT NOT NULL,
     effects          TEXT NOT NULL,
     preview_result   TEXT NOT NULL,
+    requester        TEXT NOT NULL DEFAULT '{}',
     created_at       TEXT NOT NULL,
     expires_at       TEXT NOT NULL,
     approved_at      TEXT,
     approved_by      TEXT,
+    approval_kind    TEXT,
+    approval_reason  TEXT,
+    approval_expires_at TEXT,
+    approval_contract_version TEXT,
+    approval_scope_hash TEXT,
+    approval_signature_algorithm TEXT,
+    approval_signature TEXT,
+    approval_payload TEXT,
     used_at          TEXT,
     run_id           TEXT
 )
@@ -128,6 +137,7 @@ class StateStore:
             self._conn.execute(CREATE_PREVIEWS_TABLE_SQL)
             self._conn.execute(CREATE_RECEIPTS_TABLE_SQL)
             self._migrate_latest_table()
+            self._migrate_previews_table()
             self._conn.commit()
         except sqlite3.Error as exc:
             raise StateError(f"Cannot open state database {self._db_path}: {exc}") from exc
@@ -144,6 +154,40 @@ class StateStore:
             "run_id": "ALTER TABLE task_runs ADD COLUMN run_id TEXT",
             "started_at": "ALTER TABLE task_runs ADD COLUMN started_at TEXT",
             "duration_seconds": "ALTER TABLE task_runs ADD COLUMN duration_seconds REAL",
+        }
+        for column, sql in migrations.items():
+            if column not in columns:
+                self._conn.execute(sql)
+
+    def _migrate_previews_table(self) -> None:
+        """Add delegated-approval columns without invalidating old previews."""
+        assert self._conn is not None
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(task_previews)").fetchall()
+        }
+        migrations = {
+            "requester": (
+                "ALTER TABLE task_previews ADD COLUMN requester TEXT NOT NULL DEFAULT '{}'"
+            ),
+            "approval_kind": "ALTER TABLE task_previews ADD COLUMN approval_kind TEXT",
+            "approval_reason": "ALTER TABLE task_previews ADD COLUMN approval_reason TEXT",
+            "approval_expires_at": (
+                "ALTER TABLE task_previews ADD COLUMN approval_expires_at TEXT"
+            ),
+            "approval_contract_version": (
+                "ALTER TABLE task_previews ADD COLUMN approval_contract_version TEXT"
+            ),
+            "approval_scope_hash": (
+                "ALTER TABLE task_previews ADD COLUMN approval_scope_hash TEXT"
+            ),
+            "approval_signature_algorithm": (
+                "ALTER TABLE task_previews ADD COLUMN approval_signature_algorithm TEXT"
+            ),
+            "approval_signature": (
+                "ALTER TABLE task_previews ADD COLUMN approval_signature TEXT"
+            ),
+            "approval_payload": "ALTER TABLE task_previews ADD COLUMN approval_payload TEXT",
         }
         for column, sql in migrations.items():
             if column not in columns:
@@ -584,6 +628,7 @@ class StateStore:
         inputs: dict[str, Any],
         effects: list[dict[str, Any]],
         preview_result: dict[str, Any],
+        requester: dict[str, Any] | None = None,
         expires_at: datetime | str,
     ) -> dict[str, Any]:
         """Create and return an approval-bound preview record."""
@@ -598,8 +643,9 @@ class StateStore:
             INSERT INTO task_previews (
                 preview_id, task_name, task_version, contract_version,
                 policy_version, policy_hash, policy_decision, input_hash,
-                config_hash, inputs, effects, preview_result, created_at, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                config_hash, inputs, effects, preview_result, requester,
+                created_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 preview_id,
@@ -614,6 +660,7 @@ class StateStore:
                 json.dumps(inputs),
                 json.dumps(effects),
                 json.dumps(preview_result),
+                json.dumps(requester or {}),
                 created.isoformat(),
                 expiry.isoformat(),
             ),
@@ -633,8 +680,10 @@ class StateStore:
         if row is None:
             return None
         result = dict(row)
-        for key in ("inputs", "effects", "preview_result"):
-            result[key] = json.loads(result[key])
+        for key in ("inputs", "effects", "preview_result", "requester"):
+            result[key] = json.loads(result[key] or "{}")
+        if result.get("approval_payload"):
+            result["approval_payload"] = json.loads(result["approval_payload"])
         result["expired"] = _coerce_datetime(result["expires_at"]) <= datetime.now(timezone.utc)
         return result
 
@@ -652,10 +701,67 @@ class StateStore:
         if not approved_by.strip():
             raise StateError("approved_by must be non-empty")
         conn = self._connect()
-        conn.execute(
-            "UPDATE task_previews SET approved_at = ?, approved_by = ? WHERE preview_id = ?",
+        cursor = conn.execute(
+            """
+            UPDATE task_previews
+            SET approved_at = ?, approved_by = ?, approval_kind = 'operator'
+            WHERE preview_id = ? AND approved_at IS NULL AND used_at IS NULL
+            """,
             (datetime.now(timezone.utc).isoformat(), approved_by, preview_id),
         )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            raise StateError(f"Preview '{preview_id}' is already approved or used")
+        conn.commit()
+        approved = self.get_preview(preview_id)
+        assert approved is not None
+        return approved
+
+    def approve_preview_as_agent(
+        self,
+        preview_id: str,
+        *,
+        approved_by: str,
+        approval: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Atomically store a signed delegated approval."""
+        preview = self.get_preview(preview_id)
+        if preview is None:
+            raise StateError(f"Unknown preview_id: {preview_id}")
+        if preview["expired"]:
+            raise StateError(f"Preview '{preview_id}' has expired")
+        if preview["policy_decision"] == "deny":
+            raise StateError(f"Preview '{preview_id}' was denied by policy")
+        if preview["used_at"]:
+            raise StateError(f"Preview '{preview_id}' has already been used")
+        payload = approval["payload"]
+        conn = self._connect()
+        cursor = conn.execute(
+            """
+            UPDATE task_previews
+            SET approved_at = ?, approved_by = ?, approval_kind = 'agent',
+                approval_reason = ?, approval_expires_at = ?,
+                approval_contract_version = ?, approval_scope_hash = ?,
+                approval_signature_algorithm = ?, approval_signature = ?,
+                approval_payload = ?
+            WHERE preview_id = ? AND approved_at IS NULL AND used_at IS NULL
+            """,
+            (
+                payload["approved_at"],
+                approved_by,
+                payload["reason"],
+                payload["expires_at"],
+                payload["approval_contract_version"],
+                payload["scope_hash"],
+                approval["signature_algorithm"],
+                approval["signature"],
+                json.dumps(payload, sort_keys=True, separators=(",", ":")),
+                preview_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            raise StateError(f"Preview '{preview_id}' is already approved or used")
         conn.commit()
         approved = self.get_preview(preview_id)
         assert approved is not None
