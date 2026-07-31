@@ -31,6 +31,16 @@ from docket.core import (
     wait_for_pid_exit as _wait_for_pid_exit,
 )
 from docket.logging import setup_logging
+from docket.packages import (
+    PackageError,
+    apply_update,
+    inspect_package,
+    install_package,
+    list_packages,
+    preview_update,
+    remove_package,
+)
+from docket.security import sanitize
 from docket.state import StateStore
 from docket.systemd import (
     cron_to_systemd,
@@ -131,13 +141,10 @@ def _follow_events(
     while True:
         with StateStore(state_path) as state:
             rec = state.get_run(run_id)
-            records = state.list_events(run_id, limit=5000)
+            records = state.list_events(run_id, limit=5000, after_cursor=last_seen_index)
 
-        new_records = [
-            record for record in records if int(record["event_index"]) > last_seen_index
-        ]
-        if new_records:
-            last_seen_index = _print_event_records(new_records)
+        if records:
+            last_seen_index = _print_event_records(records)
 
         if rec is None or rec["status"] in terminal_statuses:
             return
@@ -290,6 +297,98 @@ def capabilities(ctx: click.Context) -> None:
         click.echo(f"  {task['name']:24s} {task['description']}{suffix}")
 
 
+@cli.group("package")
+def package_group() -> None:
+    """Inspect and manage declarative, checksum-verified task packages."""
+
+
+def _package_call(call: Any) -> Any:
+    try:
+        return sanitize(call())
+    except PackageError as exc:
+        raise click.ClickException(f"{exc.code}: {exc}") from exc
+
+
+@package_group.command("inspect")
+@click.argument("source", type=click.Path(path_type=Path))
+@click.pass_context
+def package_inspect(ctx: click.Context, source: Path) -> None:
+    """Validate a package manifest and every declared checksum."""
+    payload = _package_call(lambda: inspect_package(source))
+    if ctx.obj["json_mode"]:
+        click.echo(json.dumps(payload, indent=2, default=str))
+    else:
+        click.echo(
+            f"{payload['status']}: {payload['manifest']['name']} {payload['manifest']['version']}"
+        )
+    if not payload["ok"]:
+        ctx.exit(1)
+
+
+@package_group.command("install")
+@click.argument("source", type=click.Path(path_type=Path))
+@click.pass_context
+def package_install(ctx: click.Context, source: Path) -> None:
+    """Install verified package bytes without executing package code."""
+    config = _load_config()
+    payload = _package_call(lambda: install_package(source, config["packages_dir"]))
+    click.echo(
+        json.dumps(payload, indent=2)
+        if ctx.obj["json_mode"]
+        else f"Installed {payload['name']} {payload['version']}"
+    )
+
+
+@package_group.command("list")
+@click.pass_context
+def package_list(ctx: click.Context) -> None:
+    """List installed packages and checksum status."""
+    config = _load_config()
+    payload = sanitize(list_packages(config["packages_dir"]))
+    if ctx.obj["json_mode"]:
+        click.echo(json.dumps(payload, indent=2, default=str))
+    elif not payload:
+        click.echo("No packages installed.")
+    else:
+        for item in payload:
+            click.echo(
+                f"{item['name']:24s} {item.get('version', '?'):12s} verified={item['verified']}"
+            )
+
+
+@package_group.command("remove")
+@click.argument("name")
+@click.option("--yes", is_flag=True, help="Confirm removal of this exact installed package.")
+@click.pass_context
+def package_remove(ctx: click.Context, name: str, yes: bool) -> None:
+    """Remove one installed package after explicit confirmation."""
+    if not yes:
+        raise click.ClickException("Refusing package removal without --yes")
+    config = _load_config()
+    payload = _package_call(lambda: remove_package(name, config["packages_dir"]))
+    click.echo(json.dumps(payload, indent=2) if ctx.obj["json_mode"] else f"Removed {name}")
+
+
+@package_group.command("update")
+@click.argument("source", type=click.Path(path_type=Path))
+@click.option("--apply", "apply_change", is_flag=True, help="Apply the previewed update.")
+@click.pass_context
+def package_update(ctx: click.Context, source: Path, apply_change: bool) -> None:
+    """Preview contract/permission changes; apply only with --apply."""
+    config = _load_config()
+    operation = apply_update if apply_change else preview_update
+    payload = _package_call(lambda: operation(source, config["packages_dir"]))
+    if ctx.obj["json_mode"]:
+        click.echo(json.dumps(payload, indent=2, default=str))
+    else:
+        click.echo(
+            f"{payload['status']}: {payload['name']} "
+            f"{payload['from_version']} -> {payload['to_version']}"
+        )
+        for key in payload["changes"]:
+            click.echo(f"  changed: {key}")
+
+
 @cli.command("new-task")
 @click.argument("task_name")
 @click.option("--description", default=None, help="Task description for docket list/describe.")
@@ -346,6 +445,9 @@ def new_task(ctx: click.Context, task_name: str, description: str | None, force:
     "--dry-run", is_flag=True, help="Preview what the task would do without side effects."
 )
 @click.option("--force", is_flag=True, help="Skip 'already ran today' guard and lock acquisition.")
+@click.option("--inputs", help="Invocation-time inputs as a JSON object.")
+@click.option("--preview-id", help="Execute an exact, unexpired policy preview.")
+@click.option("--context", help="Caller/session correlation as a JSON object.")
 @click.option(
     "--async",
     "async_mode",
@@ -354,18 +456,66 @@ def new_task(ctx: click.Context, task_name: str, description: str | None, force:
 )
 @click.option("--run-id", "existing_run_id", hidden=True)
 @click.option("--skip-daily-guard", is_flag=True, hidden=True)
+@click.option("--delegation-token", hidden=True)
 @click.pass_context
 def run(
     ctx: click.Context,
     task_name: str,
     dry_run: bool,
     force: bool,
+    inputs: str | None,
+    preview_id: str | None,
+    context: str | None,
     async_mode: bool,
     existing_run_id: str | None,
     skip_daily_guard: bool,
+    delegation_token: str | None,
 ) -> None:
     """Execute a task."""
     json_mode = ctx.obj["json_mode"]
+    invocation_inputs: dict[str, Any] | None = None
+    if inputs is not None:
+        try:
+            parsed_inputs = json.loads(inputs)
+        except json.JSONDecodeError as exc:
+            payload = {
+                "ok": False,
+                "status": "rejected",
+                "error": {"code": "invalid_json", "message": "--inputs must be valid JSON"},
+                "task": task_name,
+                "contract_version": "docket.task/v1",
+            }
+            if json_mode:
+                click.echo(json.dumps(payload))
+                ctx.exit(1)
+                return
+            raise click.ClickException(payload["error"]["message"]) from exc
+        if not isinstance(parsed_inputs, dict):
+            payload = {
+                "ok": False,
+                "status": "rejected",
+                "error": {
+                    "code": "input_schema_violation",
+                    "message": "--inputs must be a JSON object",
+                },
+                "task": task_name,
+                "contract_version": "docket.task/v1",
+            }
+            if json_mode:
+                click.echo(json.dumps(payload))
+                ctx.exit(1)
+                return
+            raise click.ClickException(payload["error"]["message"])
+        invocation_inputs = parsed_inputs
+    caller_context: dict[str, Any] = {"interface": "cli"}
+    if context is not None:
+        try:
+            parsed_context = json.loads(context)
+        except json.JSONDecodeError as exc:
+            raise click.ClickException("--context must be valid JSON") from exc
+        if not isinstance(parsed_context, dict):
+            raise click.ClickException("--context must be a JSON object")
+        caller_context.update(parsed_context)
     try:
         payload = core.run_task(
             task_name,
@@ -375,8 +525,28 @@ def run(
             existing_run_id=existing_run_id,
             skip_daily_guard=skip_daily_guard,
             spawn_async=_spawn_async_run,
+            inputs=invocation_inputs,
+            preview_id=preview_id,
+            caller_context=caller_context,
+            delegation_token=delegation_token,
         )
     except DocketError as exc:
+        if json_mode:
+            payload = (
+                exc.payload
+                if isinstance(exc.payload, dict)
+                else {
+                    "ok": False,
+                    "status": "rejected",
+                    "error": {"code": "docket_error", "message": exc.message},
+                    "task": task_name,
+                    "contract_version": "docket.task/v1",
+                    "exit_code": exc.exit_code,
+                }
+            )
+            click.echo(json.dumps(payload, indent=2, default=str))
+            ctx.exit(exc.exit_code)
+            return
         raise click.ClickException(exc.message) from exc
 
     # Daily-guard short-circuit
@@ -430,6 +600,136 @@ def run(
     ctx.exit(int(payload.get("exit_code", 0)))
 
 
+@cli.command("preview")
+@click.argument("task_name")
+@click.option("--inputs", help="Invocation-time inputs as a JSON object.")
+@click.pass_context
+def preview(ctx: click.Context, task_name: str, inputs: str | None) -> None:
+    """Preview exact effects and return an approval-bound preview ID."""
+    json_mode = ctx.obj["json_mode"]
+    try:
+        parsed = json.loads(inputs) if inputs is not None else None
+    except json.JSONDecodeError as exc:
+        raise click.ClickException("--inputs must be valid JSON") from exc
+    if parsed is not None and not isinstance(parsed, dict):
+        raise click.ClickException("--inputs must be a JSON object")
+    try:
+        payload = core.preview_task(task_name, inputs=parsed)
+    except DocketError as exc:
+        if json_mode and isinstance(exc.payload, dict):
+            click.echo(json.dumps(exc.payload, indent=2, default=str))
+            ctx.exit(exc.exit_code)
+            return
+        raise click.ClickException(exc.message) from exc
+    if json_mode:
+        click.echo(json.dumps(payload, indent=2, default=str))
+    else:
+        click.echo(f"Preview {payload['preview_id']} for '{task_name}'")
+        click.echo(f"Policy: {payload['policy']['decision']}")
+        click.echo(f"Expires: {payload['expires_at']}")
+    ctx.exit(int(payload.get("exit_code", 0)))
+
+
+@cli.command("approve")
+@click.argument("preview_id")
+@click.option("--approved-by", required=True, help="Operator identity recording approval.")
+@click.pass_context
+def approve(ctx: click.Context, preview_id: str, approved_by: str) -> None:
+    """Approve one exact, unexpired preview as an operator."""
+    json_mode = ctx.obj["json_mode"]
+    try:
+        payload = core.approve_task_preview(preview_id, approved_by=approved_by)
+    except DocketError as exc:
+        raise click.ClickException(exc.message) from exc
+    if json_mode:
+        click.echo(json.dumps(payload, indent=2, default=str))
+    else:
+        click.echo(f"Approved {preview_id} as {approved_by}")
+
+
+@cli.command("execute")
+@click.argument("task_name")
+@click.option("--preview-id", required=True, help="Exact preview to execute.")
+@click.option("--inputs", help="Inputs must match the preview exactly.")
+@click.option("--context", help="Caller/session correlation as a JSON object.")
+@click.pass_context
+def execute(
+    ctx: click.Context,
+    task_name: str,
+    preview_id: str,
+    inputs: str | None,
+    context: str | None,
+) -> None:
+    """Execute a previously previewed invocation without a force bypass."""
+    ctx.invoke(
+        run,
+        task_name=task_name,
+        dry_run=False,
+        force=False,
+        inputs=inputs,
+        preview_id=preview_id,
+        context=context,
+        async_mode=False,
+        existing_run_id=None,
+        skip_daily_guard=False,
+        delegation_token=None,
+    )
+
+
+@cli.group("receipt")
+def receipt_group() -> None:
+    """Inspect, verify, or export provenance receipts."""
+
+
+@receipt_group.command("show")
+@click.argument("receipt_or_run_id")
+@click.pass_context
+def receipt_show(ctx: click.Context, receipt_or_run_id: str) -> None:
+    """Show a receipt by receipt ID or run ID."""
+    try:
+        payload = core.receipt_status(receipt_or_run_id)
+    except DocketError as exc:
+        raise click.ClickException(exc.message) from exc
+    click.echo(json.dumps(payload, indent=2, default=str))
+
+
+@receipt_group.command("verify")
+@click.argument("receipt_or_run_id")
+@click.option("--no-artifacts", is_flag=True, help="Verify the receipt chain only.")
+@click.pass_context
+def receipt_verify(
+    ctx: click.Context,
+    receipt_or_run_id: str,
+    no_artifacts: bool,
+) -> None:
+    """Verify receipt integrity, signature, chain, and artifacts."""
+    try:
+        payload = core.verify_receipt(
+            receipt_or_run_id,
+            verify_artifacts=not no_artifacts,
+        )
+    except DocketError as exc:
+        raise click.ClickException(exc.message) from exc
+    click.echo(json.dumps(payload, indent=2, default=str))
+    ctx.exit(int(payload.get("exit_code", 0)))
+
+
+@receipt_group.command("export")
+@click.argument("receipt_or_run_id")
+@click.option("--output", type=click.Path(path_type=Path), required=True)
+def receipt_export(receipt_or_run_id: str, output: Path) -> None:
+    """Export one receipt as canonical JSON without overwriting a file."""
+    if output.exists():
+        raise click.ClickException(f"Refusing to overwrite existing file: {output}")
+    try:
+        payload = core.receipt_status(receipt_or_run_id)
+    except DocketError as exc:
+        raise click.ClickException(exc.message) from exc
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    click.echo(str(output))
+
+
 @cli.command()
 @click.argument("task_name", required=False)
 @click.option("--run-id", help="Show a specific historical run by ID.")
@@ -455,10 +755,7 @@ def status(ctx: click.Context, task_name: str | None, run_id: str | None) -> Non
             status_text = rec["status"].upper()
             duration = rec.get("duration_seconds")
             duration_text = f" in {duration:.2f}s" if duration is not None else ""
-            click.echo(
-                f"  {rec['task_name']} {status_text}{duration_text} "
-                f"at {rec['finished_at']}"
-            )
+            click.echo(f"  {rec['task_name']} {status_text}{duration_text} at {rec['finished_at']}")
             if rec["summary"]:
                 click.echo(f"    {rec['summary']}")
         return
@@ -574,9 +871,7 @@ def wait_for_run(
                     status_text = rec["status"].upper()
                     duration = rec.get("duration_seconds")
                     duration_text = f" in {duration:.2f}s" if duration is not None else ""
-                    click.echo(
-                        f"{rec['task_name']} {status_text}{duration_text}: {rec['summary']}"
-                    )
+                    click.echo(f"{rec['task_name']} {status_text}{duration_text}: {rec['summary']}")
                 else:
                     click.echo(exc.message)
         ctx.exit(exc.exit_code)
@@ -668,6 +963,7 @@ def logs(
 @cli.command("events")
 @click.argument("run_id")
 @click.option("--limit", default=500, show_default=True, help="Maximum events to show.")
+@click.option("--after", "after_cursor", default=0, show_default=True, help="Resume after cursor.")
 @click.option("--follow", is_flag=True, help="Follow events until the run finishes.")
 @click.option(
     "--poll-interval",
@@ -681,6 +977,7 @@ def events(
     ctx: click.Context,
     run_id: str,
     limit: int,
+    after_cursor: int,
     follow: bool,
     poll_interval: float,
 ) -> None:
@@ -690,7 +987,7 @@ def events(
         raise click.ClickException("events --follow cannot be combined with --json")
 
     try:
-        records = core.run_events(run_id, limit=limit)
+        records = core.run_events(run_id, limit=limit, after_cursor=after_cursor)
     except DocketError as exc:
         if json_mode:
             click.echo(json.dumps(exc.payload))
@@ -748,14 +1045,20 @@ def cancel(ctx: click.Context, run_id: str) -> None:
 
 
 @cli.command("mcp")
-def mcp() -> None:
+@click.option(
+    "--profile",
+    type=click.Choice(["observe", "execute"]),
+    default="observe",
+    show_default=True,
+)
+def mcp(profile: str) -> None:
     """Run Docket's MCP stdio server."""
     try:
         from docket.mcp_server import main as mcp_main
     except RuntimeError as exc:
         raise click.ClickException(str(exc)) from exc
 
-    mcp_main()
+    mcp_main(profile)
 
 
 @cli.command()

@@ -26,15 +26,27 @@ class LockFile:
     automatically released when the file handle is closed or the process exits.
 
     Args:
-        path: Path to the lock file. Defaults to ``~/.docket/locks/<task_name>.lock``
-            if only a task_name is provided.
+        path: Exact path to the lock file.
+        locks_dir: Profile-specific lock directory used with ``task_name``.
+            Defaults to ``~/.docket/locks`` for direct backwards-compatible use.
     """
 
-    def __init__(self, path: str | Path | None = None, *, task_name: str | None = None) -> None:
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        task_name: str | None = None,
+        locks_dir: str | Path | None = None,
+    ) -> None:
         if path is not None:
             self._path = Path(path)
         elif task_name is not None:
-            self._path = Path.home() / ".docket" / "locks" / f"{task_name}.lock"
+            directory = (
+                Path(locks_dir)
+                if locks_dir is not None
+                else Path.home() / ".docket" / "locks"
+            )
+            self._path = directory / f"{task_name}.lock"
         else:
             raise ValueError("Either path or task_name must be provided")
         self._fd: Optional[int] = None

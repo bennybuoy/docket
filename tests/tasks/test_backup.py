@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from docket.tasks.backup import BackupTask, CommandResult, _idle_timeout, _run_command
@@ -247,7 +248,7 @@ class TestBackupTask:
         assert "--exclude" in tar_cmd
         assert ".openclaw/workspace-strategist" in tar_cmd
         assert ".openclaw/github-backup" in tar_cmd
-        assert tar_cmd[-3:] == ["-C", "/home/user", ".openclaw"]
+        assert tar_cmd[-3:] == ["-C", str(Path("/home/user")), ".openclaw"]
         assert upload_cmd[:3] == ["gog", "--account", "ben@example.test"]
         assert "--parent" in upload_cmd
         assert "folder123" in upload_cmd

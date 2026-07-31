@@ -104,4 +104,9 @@ class TestCommandTask:
         assert result.ok
         with StateStore(state_path) as state:
             events = state.list_events(run["run_id"])
-        assert [event["event_type"] for event in events] == ["start", "done"]
+        assert [event["event_type"] for event in events] == ["progress", "progress"]
+        assert [event["event"]["data"]["event"] for event in events] == ["start", "done"]
+        assert all(
+            event["event"]["event_contract_version"] == "docket.event/v1"
+            for event in events
+        )

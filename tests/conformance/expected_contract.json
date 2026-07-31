@@ -1,0 +1,13 @@
+{
+  "task_contract_version": "docket.task/v1",
+  "receipt_contract_version": "docket.receipt/v1",
+  "status": "succeeded",
+  "ok": true,
+  "wakeAgent": false,
+  "verification_state": "not_declared",
+  "event_types": [
+    "run.started",
+    "run.completed",
+    "verification.completed"
+  ]
+}

@@ -63,6 +63,15 @@ These class attributes are optional but make tasks much easier for agents to use
 | `inputs` | `dict[str, str]` | Config keys, user inputs, files, or external resources the task expects |
 | `outputs` | `dict[str, str]` | Machine-readable values the task returns in `TaskResult.details` |
 | `schema` | `dict[str, dict]` | Optional config validation schema checked before execution |
+| `input_schema` | JSON Schema object | Invocation-time inputs accepted by CLI, Python, and MCP |
+| `output_schema` | JSON Schema object | Contract for `TaskResult.details` |
+| `contract_version` | string | Contract family; defaults to `docket.task/v1` |
+| `task_version` | string | Operation implementation/contract version |
+| `examples` | list of objects | Safe example invocation inputs |
+| `defaults` | object | Human/agent-facing default summary |
+| `effects` | list of objects | Declared side effects (policy semantics are documented separately) |
+| `required_credentials` | list of strings | Credential names, never credential values |
+| `preview_supported` | bool | Whether `dry_run()` provides a supported preview |
 | `required_env` | `list[str]` | Environment variables needed at runtime |
 | `network` | `bool` | Whether the task calls external services |
 | `destructive` | `bool` | Whether the task can delete, overwrite, charge money, or mutate important state |
@@ -92,6 +101,53 @@ class VitalsCheckIn(BaseTask):
 Supported types are `string`, `integer`, `number`, `boolean`, `array`, and
 `object` plus short aliases such as `str`, `int`, `bool`, `list`, and `dict`.
 Unknown config keys are allowed unless a task validates them itself.
+
+### Typed invocation and output schemas
+
+`input_schema` and `output_schema` are JSON Schema 2020-12 contracts. Static
+task configuration remains supported: keys declared in `input_schema` are read
+from `tasks.<name>` and invocation inputs override only those declared keys.
+This lets an operator set durable defaults while an agent supplies different
+safe parameters per call.
+
+```python
+class VitalsCheckIn(BaseTask):
+    name = "vitals-check-in"
+    description = "Check recorded vitals"
+    input_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "time_of_day": {
+                "enum": ["morning", "midday", "evening"],
+                "default": "morning",
+            },
+        },
+        "additionalProperties": False,
+    }
+    output_schema = {
+        "type": "object",
+        "properties": {"count": {"type": "integer"}},
+        "required": ["count"],
+    }
+```
+
+Invoke the contract consistently:
+
+```bash
+docket --json run vitals-check-in --inputs '{"time_of_day":"evening"}'
+```
+
+```python
+from docket import api
+
+result = api.run_task("vitals-check-in", inputs={"time_of_day": "evening"})
+```
+
+MCP callers pass the same JSON object as `inputs`. Input failures occur before
+task code runs. Output failures replace the invalid result with a redacted,
+structured `output_schema_violation` failure. Do not put secrets in schema
+defaults or examples.
 
 ## Task config
 
@@ -209,7 +265,10 @@ docket --json run my-task --dry-run
 
 ## Lock files
 
-When a task runs, Docket acquires a lock file at `~/.docket/locks/<task_name>.lock` to prevent concurrent execution. Locks use native file locking (`fcntl` on Unix, `msvcrt` on Windows) and store the owning PID and timestamp for debugging.
+When a task runs, Docket acquires a lock file below the active profile's
+`locks_dir` (default `~/.docket/locks/<task_name>.lock`) to prevent concurrent
+execution. Locks use native file locking (`fcntl` on Unix, `msvcrt` on Windows)
+and store the owning PID and timestamp for debugging.
 
 - **Automatic**: Locks are acquired before the task runs and released when it finishes (including on exceptions).
 - **Stale detection**: If the PID in the lock file belongs to a process that is no longer running, the stale lock is cleaned up automatically.

@@ -8,11 +8,16 @@ from typing import Any
 
 import yaml
 
+from docket.packages import PackageError, installed_task_configs
+from docket.schema import SchemaError, check_json_schema
+
 DEFAULT_CONFIG_DIR = Path.home() / ".docket"
 DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "config.yaml"
 DEFAULT_STATE_PATH = DEFAULT_CONFIG_DIR / "state.db"
 DEFAULT_TASKS_DIR = DEFAULT_CONFIG_DIR / "tasks"
 DEFAULT_LOGS_DIR = DEFAULT_CONFIG_DIR / "logs"
+DEFAULT_LOCKS_DIR = DEFAULT_CONFIG_DIR / "locks"
+DEFAULT_PACKAGES_DIR = DEFAULT_CONFIG_DIR / "packages"
 
 
 class ConfigError(Exception):
@@ -33,6 +38,13 @@ COMMON_TASK_KEYS = {
     "agent_notes",
     "inputs",
     "outputs",
+    "input_schema",
+    "output_schema",
+    "examples",
+    "defaults",
+    "effects",
+    "required_credentials",
+    "preview_supported",
     "required_env",
     "depends_on",
     "network",
@@ -87,12 +99,15 @@ HEALTH_CHECKS = {"disk", "memory", "systemd-units"}
 HBACKUP_ACTIONS = {"backup", "auto", "list", "upload", "setup-drive"}
 
 
-def _default_config() -> dict[str, Any]:
+def _default_config(config_dir: Path | None = None) -> dict[str, Any]:
     """Return the default config structure."""
+    base_dir = config_dir or DEFAULT_CONFIG_DIR
     return {
-        "state_dir": str(DEFAULT_STATE_PATH),
-        "tasks_dir": str(DEFAULT_TASKS_DIR),
-        "logs_dir": str(DEFAULT_LOGS_DIR),
+        "state_dir": str(base_dir / "state.db"),
+        "tasks_dir": str(base_dir / "tasks"),
+        "logs_dir": str(base_dir / "logs"),
+        "locks_dir": str(base_dir / "locks"),
+        "packages_dir": str(base_dir / "packages"),
         "tasks": {},
     }
 
@@ -115,7 +130,7 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
     if path is None:
         path = Path(os.environ.get("DOCKET_CONFIG", DEFAULT_CONFIG_PATH))
 
-    merged = _default_config()
+    merged = _default_config(path.parent)
 
     if path.exists():
         try:
@@ -141,7 +156,7 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
         merged["tasks"] = {**tasks_defaults, **tasks_file}
 
     # Expand paths.
-    for key in ("state_dir", "tasks_dir", "logs_dir"):
+    for key in ("state_dir", "tasks_dir", "logs_dir", "locks_dir", "packages_dir"):
         if key in merged and isinstance(merged[key], str):
             merged[key] = _expand_path(merged[key])
 
@@ -149,6 +164,14 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
     merged.setdefault("tasks_dir", str(DEFAULT_TASKS_DIR))
     merged.setdefault("state_dir", str(DEFAULT_STATE_PATH))
     merged.setdefault("logs_dir", str(DEFAULT_LOGS_DIR))
+    merged.setdefault("locks_dir", str(DEFAULT_LOCKS_DIR))
+    merged.setdefault("packages_dir", str(DEFAULT_PACKAGES_DIR))
+
+    try:
+        package_tasks = installed_task_configs(merged["packages_dir"])
+    except PackageError as exc:
+        raise ConfigError(f"Installed package error: {exc}") from exc
+    merged["tasks"] = {**package_tasks, **merged["tasks"]}
 
     validate_config(merged)
     return merged
@@ -170,6 +193,33 @@ def validate_config(config: dict[str, Any]) -> None:
     """Validate Docket's shared configuration contract."""
     for key in ("state_dir", "tasks_dir", "logs_dir"):
         _require_str(config, key, context="config")
+    if "locks_dir" in config:
+        _require_str(config, "locks_dir", context="config")
+    if "packages_dir" in config:
+        _require_str(config, "packages_dir", context="config")
+    if "policy" in config:
+        _validate_policy_config(config["policy"])
+    if "receipts" in config:
+        receipts = config["receipts"]
+        if not isinstance(receipts, dict):
+            raise ConfigError("Config key 'receipts' must be a mapping")
+        if "signing_key_env" in receipts:
+            _require_str(receipts, "signing_key_env", context="config receipts", allow_empty=False)
+    if "wake_agent" in config:
+        wake = config["wake_agent"]
+        if not isinstance(wake, dict):
+            raise ConfigError("Config key 'wake_agent' must be a mapping")
+        if "adapter" in wake and wake["adapter"] != "hermes":
+            raise ConfigError("config wake_agent key 'adapter' must be 'hermes'")
+        if "command" in wake:
+            _require_str_or_str_list(
+                wake,
+                "command",
+                context="config wake_agent",
+                allow_empty=False,
+            )
+        if "timeout_seconds" in wake:
+            _require_positive_number(wake, "timeout_seconds", context="config wake_agent")
 
     tasks = config.get("tasks", {})
     if not isinstance(tasks, dict):
@@ -182,6 +232,56 @@ def validate_config(config: dict[str, Any]) -> None:
             raise ConfigError(f"Task '{task_name}' config must be a mapping")
         _validate_task_config(task_name, task_config)
     _validate_dependency_graph(tasks)
+
+
+def _validate_policy_config(policy: Any) -> None:
+    if not isinstance(policy, dict):
+        raise ConfigError("Config key 'policy' must be a mapping")
+    context = "config policy"
+    if "version" in policy:
+        _require_str(policy, "version", context=context, allow_empty=False)
+    if "approval_risk" in policy and policy["approval_risk"] not in {
+        "low",
+        "medium",
+        "high",
+        "critical",
+    }:
+        raise ConfigError("config policy key 'approval_risk' must be a risk level")
+    for key in (
+        "deny_effect_types",
+        "allowed_network_domains",
+        "allowed_filesystem_roots",
+        "allowed_processes",
+        "allowed_services",
+        "allowed_credentials",
+    ):
+        if key in policy:
+            _require_str_list(policy, key, context=context)
+    if "allow_privilege" in policy:
+        _require_bool(policy, "allow_privilege", context=context)
+    if "enforce_preview" in policy:
+        _require_bool(policy, "enforce_preview", context=context)
+    for key in (
+        "max_cost",
+        "max_duration_seconds",
+        "max_concurrency",
+        "min_cooldown_seconds",
+        "approval_ttl_seconds",
+    ):
+        if key in policy:
+            _require_positive_number(policy, key, context=context)
+    if "resource_limits" in policy:
+        limits = policy["resource_limits"]
+        if not isinstance(limits, dict) or not all(
+            isinstance(name, str)
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and value >= 0
+            for name, value in limits.items()
+        ):
+            raise ConfigError(
+                "config policy key 'resource_limits' must map names to non-negative numbers"
+            )
 
 
 def _validate_task_config(task_name: str, config: dict[str, Any]) -> None:
@@ -206,6 +306,26 @@ def _validate_task_config(task_name: str, config: dict[str, Any]) -> None:
         _require_str_mapping(config, "inputs", context=context)
     if "outputs" in config:
         _require_str_mapping(config, "outputs", context=context)
+    for key in ("input_schema", "output_schema", "defaults"):
+        if key in config and not isinstance(config[key], dict):
+            raise ConfigError(f"{context} key '{key}' must be a mapping")
+    for kind in ("input", "output"):
+        key = f"{kind}_schema"
+        if key in config:
+            try:
+                check_json_schema(task_name, config[key], kind=kind)
+            except SchemaError as exc:
+                raise ConfigError(str(exc)) from exc
+    for key in ("examples", "effects"):
+        if key in config and (
+            not isinstance(config[key], list)
+            or not all(isinstance(item, dict) for item in config[key])
+        ):
+            raise ConfigError(f"{context} key '{key}' must be a list of mappings")
+    if "required_credentials" in config:
+        _require_str_list(config, "required_credentials", context=context)
+    if "preview_supported" in config:
+        _require_bool(config, "preview_supported", context=context)
     if "required_env" in config:
         _require_str_list(config, "required_env", context=context)
     if "depends_on" in config:
@@ -262,8 +382,7 @@ def _validate_hbackup_config(config: dict[str, Any]) -> None:
         action = config["action"]
         if action not in HBACKUP_ACTIONS:
             raise ConfigError(
-                "task 'hbackup' key 'action' must be one of: "
-                + ", ".join(sorted(HBACKUP_ACTIONS))
+                "task 'hbackup' key 'action' must be one of: " + ", ".join(sorted(HBACKUP_ACTIONS))
             )
     if "hbackup_command" in config:
         command = config["hbackup_command"]
@@ -490,9 +609,7 @@ def _validate_notify_config(value: Any, *, context: str) -> None:
             raise ConfigError(f"{context} key 'notify.on' must be a string or list of strings")
         unknown = sorted({item.lower() for item in events} - {"success", "failure", "complete"})
         if unknown:
-            raise ConfigError(
-                f"{context} key 'notify.on' unknown event(s): {', '.join(unknown)}"
-            )
+            raise ConfigError(f"{context} key 'notify.on' unknown event(s): {', '.join(unknown)}")
 
     if "message" in value and not isinstance(value["message"], str):
         raise ConfigError(f"{context} key 'notify.message' must be a string")

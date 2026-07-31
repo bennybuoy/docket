@@ -37,7 +37,7 @@ tasks:
 docket --json capabilities
 docket --json describe hbackup
 docket --json run hbackup --dry-run
-docket --json run hbackup --async --force
+docket --json run hbackup --async
 docket logs <run_id> --follow
 docket --json status --run-id <run_id>
 ```

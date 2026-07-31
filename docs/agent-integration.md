@@ -8,21 +8,65 @@ daemon, etc.) needs to integrate with Docket reliably.
 
 ## Quick Start
 
-The three commands an agent uses most:
+Start with the self-describing contract, then describe before execution:
 
 ```bash
 # 1. Discover what's available
-docket list --json
+docket --json capabilities
 
 # 2. Run a task
-docket run backup --json
+docket --json describe backup
 
 # 3. Check last-known status
-docket status backup --json
+docket --json run backup --dry-run
 ```
 
 All three support `--json` for machine-readable output.  When in doubt, add
 `--json`.
+
+If `describe` returns a non-empty `input_schema`, pass invocation values with
+`--inputs` rather than editing configuration or Python:
+
+```bash
+docket --json run health-check --dry-run \
+  --inputs '{"checks":["disk"],"disk_threshold_pct":85}'
+```
+
+The Python API and MCP tools accept the same object as `inputs`. Undeclared
+fields and wrong types are rejected before execution. The Python API and MCP
+do not expose the human CLI's `--force` bypass.
+
+For a policy-bound operation, use `preview` and retain the exact inputs:
+
+```bash
+docket --json preview cleanup --inputs '{"target":"/srv/agent-data/old"}'
+# An operator approves the returned preview_id outside the agent interface.
+docket --json execute cleanup --preview-id <preview_id> \
+  --inputs '{"target":"/srv/agent-data/old"}'
+```
+
+Do not retry with modified inputs or reuse a preview. Changed, expired, denied,
+unapproved, and consumed previews fail closed. In MCP use
+`docket_preview_task` then `docket_execute_task`; there is intentionally no MCP
+approval tool.
+
+Successful execution returns a provenance receipt. Preserve its `receipt_id`
+or the run ID and verify before trusting artifacts:
+
+```bash
+docket receipt verify <receipt_id>
+```
+
+In Python use `api.receipt(id)` and `api.verify_receipt(id)`; MCP exposes
+`docket_receipt` and `docket_verify_receipt`. Supply caller correlation with
+CLI `--context`, Python `context={...}`, or the MCP `context` field. Credential
+values never belong in context.
+
+Use `after_cursor` when resuming event observation. Every record contains a
+`docket.event/v1` envelope and monotonically increasing per-run `event_index`.
+On terminal results, inspect `wakeAgent`: false means no reasoning turn is
+needed; true includes severity, reason, evidence, recommended action, and wake
+delivery status. See [Events and wakeAgent](events-and-wake.md).
 
 ---
 
@@ -30,19 +74,19 @@ All three support `--json` for machine-readable output.  When in doubt, add
 
 | Stream | Content |
 |--------|---------|
-| **stdout** | Task output (e.g., file lists, backup stats). |
-| **stderr** | Structured JSON envelope with `ok`, `summary`, `details`, `exit_code`, etc. |
+| **stdout** | One structured JSON envelope with `ok`, `summary`, `details`, `exit_code`, etc. |
+| **stderr** | Diagnostic log records enabled by `-v` / `-vv`; do not parse as the result. |
 | **exit code** | 0 = success, 1 = failure, 2 = dry-run |
 
 Parsing strategy:
 
 ```bash
-# Capture task output on stdout, metadata on stderr
-docket run backup --json 2>meta.json
-cat meta.json | python3 -c "import json, sys; d=json.load(sys.stdin); print(d['ok'])"
+# Capture the complete machine result from stdout
+docket --json run backup >result.json
+python3 -c "import json; d=json.load(open('result.json')); print(d['ok'])"
 ```
 
-Example `stderr` JSON envelope:
+Example stdout JSON envelope:
 
 ```json
 {
@@ -93,8 +137,7 @@ proc = subprocess.run(
     ["docket", "run", "backup", "--json"],
     capture_output=True, text=True,
 )
-meta = json.loads(proc.stderr)  # structured result
-task_output = proc.stdout       # what the task printed
+meta = json.loads(proc.stdout)  # structured result
 
 if proc.returncode == 0:
     print("Success:", meta["summary"])
@@ -198,8 +241,8 @@ def run_docket_task(task_name: str, dry_run: bool = False) -> dict:
     proc = subprocess.run(args, capture_output=True, text=True)
     return {
         "exit_code": proc.returncode,
-        "metadata": json.loads(proc.stderr) if proc.stderr.strip() else {},
-        "output": proc.stdout.strip(),
+        "metadata": json.loads(proc.stdout) if proc.stdout.strip() else {},
+        "diagnostics": proc.stderr.strip(),
     }
 
 # Usage: dry-run first, then commit
@@ -283,7 +326,7 @@ proc = subprocess.run(
     ["docket", "run", "backup", "--json"],
     capture_output=True, text=True,
 )
-result = json.loads(proc.stderr)
+result = json.loads(proc.stdout)
 
 assert result["ok"] is True
 print(f"Summary: {result['summary']}")
@@ -293,7 +336,7 @@ print(f"Details: {result['details']}")
 ### Shell (jq)
 
 ```bash
-docket run backup --json 2>result.json
+docket --json run backup >result.json
 jq -r '.summary' result.json
 ```
 
@@ -301,7 +344,7 @@ jq -r '.summary' result.json
 
 ```javascript
 const { execSync } = require("child_process");
-const output = execSync("docket run backup --json 2>&1 1>/dev/null", {
+const output = execSync("docket --json run backup", {
   encoding: "utf8",
 });
 const result = JSON.parse(output);

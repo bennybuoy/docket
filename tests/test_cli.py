@@ -48,7 +48,7 @@ class TestCLIHelp:
     def test_version(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["--version"])
         assert result.exit_code == 0
-        assert "0.2.2" in result.output
+        assert "0.3.0" in result.output
 
 
 class TestListCommand:
@@ -238,8 +238,27 @@ class TestCapabilitiesCommand:
             events_result = runner.invoke(cli, ["--json", "events", run_id])
             assert events_result.exit_code == 0, events_result.output
             events = json.loads(events_result.output)
-            assert [event["event_type"] for event in events] == ["start", "done"]
-            assert events[-1]["event"] == {"event": "done", "count": 2}
+            assert [event["event_type"] for event in events] == [
+                "run.started",
+                "progress",
+                "progress",
+                "run.completed",
+                "verification.completed",
+            ]
+            assert [events[1]["event"]["data"]["event"], events[2]["event"]["data"]["event"]] == [
+                "start",
+                "done",
+            ]
+
+            resumed_result = runner.invoke(
+                cli,
+                ["--json", "events", run_id, "--after", str(events[2]["event_index"])],
+            )
+            resumed = json.loads(resumed_result.output)
+            assert [event["event_type"] for event in resumed] == [
+                "run.completed",
+                "verification.completed",
+            ]
         finally:
             cfg_mod.DEFAULT_CONFIG_PATH = original
 
@@ -896,7 +915,7 @@ class TestRunForceSkipsLock:
         # Create a fake lock file to simulate another process holding the lock
         from docket.lockfile import LockFile
 
-        lock = LockFile(task_name="backup")
+        lock = LockFile(task_name="backup", locks_dir=docket_home / "locks")
         lock.path.parent.mkdir(parents=True, exist_ok=True)
         # Write a stale-looking lock with a dead PID so is_locked would return True initially
         # but we'll also hold the lock via fcntl to truly test

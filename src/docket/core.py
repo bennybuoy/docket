@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 import shutil
 import signal
 import subprocess
@@ -20,13 +21,24 @@ from typing import Any, Callable
 
 from docket import __version__
 from docket.config import ConfigError, get_task_config, load_config
+from docket.events import lifecycle_event
 from docket.hooks import Hooks
 from docket.lockfile import LockFile
+from docket.policy import PolicyError, canonical_hash, evaluate_policy, resolve_effects
+from docket.receipts import build_receipt_payload, normalize_context, verify_receipt_artifacts
 from docket.registry import Registry, RegistryError
 from docket.retry import retry
-from docket.schema import SchemaError, validate_task_schema
+from docket.schema import (
+    SchemaError,
+    check_json_schema,
+    prepare_invocation_inputs,
+    validate_json_schema,
+    validate_task_schema,
+)
+from docket.security import sanitize_with_config
 from docket.state import StateError, StateStore
 from docket.task import TaskResult
+from docket.wake import deliver_wake
 
 logger = logging.getLogger("docket.core")
 
@@ -67,6 +79,18 @@ COMMAND_CAPABILITIES = [
         "name": "run <task> --dry-run",
         "summary": "Preview a task without side effects.",
         "agent_use": "Check expected behavior before real execution.",
+        "json": True,
+    },
+    {
+        "name": "preview <task>",
+        "summary": "Resolve exact effects and create an expiring policy preview.",
+        "agent_use": "Obtain a preview ID before policy-bound execution.",
+        "json": True,
+    },
+    {
+        "name": "execute <task> --preview-id <id>",
+        "summary": "Execute inputs bound to an approved preview.",
+        "agent_use": "Execute without a force or policy bypass.",
         "json": True,
     },
     {
@@ -117,6 +141,18 @@ COMMAND_CAPABILITIES = [
         "agent_use": "Check for failed, degraded, stale, or never-run tasks in one call.",
         "json": True,
     },
+    {
+        "name": "receipt show|verify|export <id>",
+        "summary": "Inspect, verify, or export a provenance receipt.",
+        "agent_use": "Verify who ran what, under which policy, and whether artifacts changed.",
+        "json": True,
+    },
+    {
+        "name": "package inspect|list",
+        "summary": "Inspect trusted task-package contracts and installed integrity.",
+        "agent_use": "Review provenance, schemas, effects, requirements, and checksums.",
+        "json": True,
+    },
 ]
 
 
@@ -156,25 +192,137 @@ def _registry(config: dict[str, Any]) -> Registry:
     return Registry(tasks_dir=config.get("tasks_dir"), task_configs=config.get("tasks"))
 
 
+def _prepare_invocation(
+    config: dict[str, Any],
+    task_name: str,
+    inputs: dict[str, Any] | None,
+) -> tuple[
+    type[Any],
+    Any,
+    dict[str, Any],
+    dict[str, Any],
+    dict[str, Any],
+    dict[str, str],
+]:
+    registry = _registry(config)
+    try:
+        task_cls = registry.get(task_name)
+    except RegistryError as exc:
+        raise DocketError(str(exc)) from exc
+
+    task = task_cls()
+    task_config = get_task_config(config, task_name)
+    contract_version = getattr(task_cls, "contract_version", "docket.task/v1")
+    contract_fields = {
+        "contract_version": contract_version,
+        "task_version": getattr(task_cls, "task_version", "1"),
+    }
+    input_schema = getattr(task_cls, "input_schema", {})
+    declared_properties = input_schema.get("properties", {}) if input_schema else {}
+    static_inputs = (
+        {key: task_config[key] for key in declared_properties if key in task_config}
+        if isinstance(declared_properties, dict)
+        else {}
+    )
+    supplied_inputs = {**static_inputs, **(inputs or {})}
+    try:
+        validate_task_schema(task_name, task_config, getattr(task_cls, "schema", {}))
+        invocation_inputs = prepare_invocation_inputs(task_name, supplied_inputs, input_schema)
+    except SchemaError as exc:
+        payload = exc.payload(task_name=task_name, contract_version=contract_version)
+        raise DocketError(str(exc), payload=payload) from exc
+    effective_config = {**task_config, **invocation_inputs}
+    return (
+        task_cls,
+        task,
+        task_config,
+        invocation_inputs,
+        effective_config,
+        contract_fields,
+    )
+
+
+def _declared_effects(task_cls: type[Any]) -> list[dict[str, Any]]:
+    effects = list(getattr(task_cls, "effects", []) or [])
+    if effects:
+        return effects
+    compatibility: list[dict[str, Any]] = []
+    if bool(getattr(task_cls, "network", False)):
+        compatibility.append(
+            {"type": "network", "action": "connect", "domain": "*", "risk": "medium"}
+        )
+    if bool(getattr(task_cls, "destructive", False)):
+        compatibility.append(
+            {
+                "type": "filesystem",
+                "action": "mutate",
+                "target": "*",
+                "risk": "high",
+            }
+        )
+    return compatibility
+
+
+def _receipt_signing_key(config: dict[str, Any]) -> str | None:
+    receipts = config.get("receipts", {})
+    env_name = receipts.get("signing_key_env") if isinstance(receipts, dict) else None
+    if not env_name:
+        return None
+    value = os.environ.get(str(env_name))
+    if not value:
+        raise DocketError(
+            f"Receipt signing key environment variable '{env_name}' is not set",
+            payload={
+                "ok": False,
+                "status": "rejected",
+                "error": {
+                    "code": "receipt_signing_key_missing",
+                    "message": "Configured receipt signing key is unavailable",
+                },
+                "contract_version": "docket.task/v1",
+                "exit_code": 1,
+            },
+        )
+    return value
+
+
 def _task_metadata(
     name: str,
     cls: type[Any],
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     config = config or {}
-    return {
+    try:
+        check_json_schema(name, getattr(cls, "input_schema", {}), kind="input")
+        check_json_schema(name, getattr(cls, "output_schema", {}), kind="output")
+    except SchemaError as exc:
+        raise DocketError(str(exc), payload=exc.payload(
+            task_name=name,
+            contract_version=getattr(cls, "contract_version", "docket.task/v1"),
+        )) from exc
+    payload = {
         "name": name,
         "description": cls.description,
         "agent_notes": config.get("agent_notes", ""),
         "inputs": getattr(cls, "inputs", {}),
         "outputs": getattr(cls, "outputs", {}),
         "schema": getattr(cls, "schema", {}),
+        "contract_version": getattr(cls, "contract_version", "docket.task/v1"),
+        "task_version": getattr(cls, "task_version", "1"),
+        "input_schema": getattr(cls, "input_schema", {}),
+        "output_schema": getattr(cls, "output_schema", {}),
+        "examples": getattr(cls, "examples", []),
+        "defaults": getattr(cls, "defaults", {}),
+        "effects": getattr(cls, "effects", []),
+        "required_credentials": getattr(cls, "required_credentials", []),
+        "preview_supported": bool(getattr(cls, "preview_supported", True)),
         "required_env": getattr(cls, "required_env", []),
         "destructive": bool(getattr(cls, "destructive", False)),
         "network": bool(getattr(cls, "network", False)),
         "configured": bool(config),
-        "config": config,
+        "config": sanitize_with_config(config, config),
     }
+    return sanitize_with_config(payload, config)
 
 
 def _log_path(config: dict[str, Any], run_id: str) -> Path:
@@ -193,6 +341,9 @@ def spawn_async_run(
     run_id: str,
     dry_run: bool,
     force: bool,
+    inputs: dict[str, Any] | None,
+    delegation_token: str,
+    caller_context: dict[str, Any] | None,
     log_path: Path,
 ) -> subprocess.Popen[bytes]:
     """Spawn `python -m docket.cli ... run --run-id <id>` as a child process."""
@@ -210,6 +361,15 @@ def spawn_async_run(
         cmd.append("--dry-run")
     if force:
         cmd.append("--force")
+    if inputs:
+        import json
+
+        cmd.extend(["--inputs", json.dumps(inputs, separators=(",", ":"))])
+    cmd.extend(["--delegation-token", delegation_token])
+    if caller_context:
+        import json
+
+        cmd.extend(["--context", json.dumps(caller_context, separators=(",", ":"))])
     cmd.append(task_name)
 
     env = os.environ.copy()
@@ -306,14 +466,133 @@ def _restore_env(previous: dict[str, str | None]) -> None:
             os.environ[key] = value
 
 
-def _record_result_events(
+def _sanitize_task_result(
+    result: TaskResult,
+    config: dict[str, Any],
+    *,
+    dry_run: bool | None = None,
+) -> TaskResult:
+    """Sanitize a task result and derive conservative escalation defaults."""
+    wake_agent = bool(result.wake_agent or not result.ok)
+    severity = result.severity
+    if severity not in {"debug", "info", "warning", "error", "critical"}:
+        severity = "error" if not result.ok else "info"
+    elif not result.ok and severity in {"debug", "info"}:
+        severity = "error"
+    reason = result.reason or (result.summary if wake_agent else None)
+    recommended_action = result.recommended_action
+    if wake_agent and not recommended_action:
+        recommended_action = "Inspect the receipt, events, and task configuration."
+    return TaskResult(
+        ok=result.ok,
+        summary=sanitize_with_config(result.summary, config),
+        details=sanitize_with_config(result.details, config),
+        dry_run=result.dry_run if dry_run is None else dry_run,
+        wake_agent=wake_agent,
+        severity=severity,
+        reason=sanitize_with_config(reason, config),
+        evidence=sanitize_with_config(result.evidence, config),
+        recommended_action=sanitize_with_config(recommended_action, config),
+    )
+
+
+def _record_lifecycle_events(
     state: StateStore,
     run_record: dict[str, Any],
     result: TaskResult,
+    *,
+    retry_count: int,
+    authorization: dict[str, Any] | None,
+    receipt: dict[str, Any],
+    wake_delivery: dict[str, Any],
+    include_task_events: bool,
+    include_start: bool,
 ) -> None:
-    events = result.details.get("events")
-    if isinstance(events, list) and all(isinstance(event, dict) for event in events):
-        state.add_events(run_record["run_id"], events, replace=True)
+    events: list[dict[str, Any]] = []
+    if include_start:
+        events.append(lifecycle_event(
+            "run.started",
+            message=f"Started task '{run_record['task_name']}'",
+            data={"run_id": run_record["run_id"]},
+            timestamp=run_record["started_at"],
+        ))
+    if authorization and authorization.get("preview_id"):
+        events.append(
+            lifecycle_event(
+                "approval.accepted",
+                message="Accepted policy-bound preview",
+                data={"preview_id": authorization["preview_id"]},
+            )
+        )
+    for attempt in range(1, retry_count + 1):
+        events.append(
+            lifecycle_event(
+                "run.retry",
+                message=f"Retrying task after failed attempt {attempt}",
+                severity="warning",
+                data={"failed_attempt": attempt, "next_attempt": attempt + 1},
+            )
+        )
+    task_events = result.details.get("events")
+    if include_task_events and isinstance(task_events, list):
+        events.extend(
+            lifecycle_event(
+                "progress",
+                message=str(event.get("message") or event.get("event") or "Task progress"),
+                data=event,
+            )
+            for event in task_events
+            if isinstance(event, dict)
+        )
+    warnings = result.details.get("warnings")
+    if isinstance(warnings, list):
+        events.extend(
+            lifecycle_event("warning", message=str(warning), severity="warning")
+            for warning in warnings
+        )
+    for artifact in receipt.get("artifacts", []):
+        events.append(
+            lifecycle_event(
+                "artifact.produced",
+                message=f"Recorded artifact {artifact.get('path')}",
+                data=artifact,
+            )
+        )
+    events.append(
+        lifecycle_event(
+            "run.completed",
+            message=result.summary,
+            severity="info" if result.ok else "error",
+            data={"ok": result.ok, "exit_code": result.exit_code},
+            timestamp=run_record["finished_at"],
+        )
+    )
+    events.append(
+        lifecycle_event(
+            "verification.completed",
+            message=f"Verification state: {receipt['verification']['state']}",
+            severity="error" if receipt["verification"]["state"] == "failed" else "info",
+            data={
+                "receipt_id": receipt["receipt_id"],
+                "state": receipt["verification"]["state"],
+            },
+        )
+    )
+    if result.wake_agent:
+        events.append(
+            lifecycle_event(
+                "escalation.required",
+                message=result.reason or result.summary,
+                severity=result.severity,
+                data={
+                    "reason": result.reason,
+                    "evidence": result.evidence,
+                    "recommended_action": result.recommended_action,
+                    "delivery": wake_delivery,
+                },
+            )
+        )
+    state.add_events(run_record["run_id"], events)
 
 
 def _poll_recommendation(duration_stats: dict[str, Any]) -> dict[str, Any]:
@@ -424,7 +703,7 @@ def capabilities() -> dict[str, Any]:
         _task_metadata(name, cls, get_task_config(config, name) or None)
         for name, cls in sorted(tasks.items())
     ]
-    return {
+    payload = {
         "tool": "docket",
         "version": __version__,
         "agent_contract_version": 1,
@@ -432,10 +711,64 @@ def capabilities() -> dict[str, Any]:
             "state_dir": config["state_dir"],
             "tasks_dir": config["tasks_dir"],
             "logs_dir": config["logs_dir"],
+            "packages_dir": config["packages_dir"],
         },
         "commands": COMMAND_CAPABILITIES,
         "tasks": task_payload,
     }
+    return sanitize_with_config(payload, config)
+
+
+def sanitize_for_agent(value: Any) -> Any:
+    """Return a redacted representation safe for an agent-facing interface."""
+    config = _config()
+    return sanitize_with_config(value, config)
+
+
+def receipt_status(receipt_or_run_id: str) -> dict[str, Any]:
+    """Return one sanitized provenance receipt by receipt or run ID."""
+    config = _config()
+    with StateStore(config["state_dir"]) as state:
+        receipt = state.get_receipt(receipt_or_run_id)
+    if receipt is None:
+        raise DocketError(
+            f"Receipt '{receipt_or_run_id}' was not found",
+            payload={
+                "ok": False,
+                "status": "not_found",
+                "error": {"code": "receipt_not_found", "message": "Receipt was not found"},
+                "exit_code": 1,
+            },
+        )
+    return sanitize_with_config(receipt, config)
+
+
+def verify_receipt(receipt_or_run_id: str, *, verify_artifacts: bool = True) -> dict[str, Any]:
+    """Verify receipt integrity, signature, chain link, and current artifacts."""
+    config = _config()
+    signing_key = _receipt_signing_key(config)
+    try:
+        with StateStore(config["state_dir"]) as state:
+            integrity = state.verify_receipt(receipt_or_run_id, signing_key=signing_key)
+            receipt = state.get_receipt(receipt_or_run_id)
+    except StateError as exc:
+        raise DocketError(str(exc)) from exc
+    assert receipt is not None
+    artifact_result = (
+        verify_receipt_artifacts(receipt)
+        if verify_artifacts
+        else {"ok": True, "state": "not_checked", "checks": []}
+    )
+    return sanitize_with_config(
+        {
+            "ok": integrity["ok"] and artifact_result["ok"],
+            "status": "verified" if integrity["ok"] and artifact_result["ok"] else "failed",
+            "integrity": integrity,
+            "artifacts": artifact_result,
+            "exit_code": 0 if integrity["ok"] and artifact_result["ok"] else 1,
+        },
+        config,
+    )
 
 
 def task_status(
@@ -559,7 +892,12 @@ def run_logs(run_id: str, *, tail: int | None = None) -> dict[str, Any]:
     }
 
 
-def run_events(run_id: str, *, limit: int = 500) -> list[dict[str, Any]]:
+def run_events(
+    run_id: str,
+    *,
+    limit: int = 500,
+    after_cursor: int = 0,
+) -> list[dict[str, Any]]:
     """Return structured events for a run, ordered by event index."""
     config = _config()
     with StateStore(config["state_dir"]) as state:
@@ -569,7 +907,7 @@ def run_events(run_id: str, *, limit: int = 500) -> list[dict[str, Any]]:
                 f"Run '{run_id}' was not found.",
                 payload={"run_id": run_id, "status": "not_found"},
             )
-        return state.list_events(run_id, limit=limit)
+        return state.list_events(run_id, limit=limit, after_cursor=after_cursor)
 
 
 def cancel_run(
@@ -929,7 +1267,7 @@ def _run_dependencies(
             payload = run_task(
                 dependency,
                 dry_run=dry_run,
-                force=True,
+                force=False,
                 spawn_async=spawn_async,
             )
         except DocketError as exc:
@@ -949,6 +1287,264 @@ def _run_dependencies(
     return True, results, None
 
 
+def _policy_failure(
+    task_name: str,
+    contract_fields: dict[str, str],
+    *,
+    code: str,
+    message: str,
+    details: dict[str, Any] | None = None,
+) -> DocketError:
+    payload = {
+        **contract_fields,
+        "ok": False,
+        "status": "rejected",
+        "task": task_name,
+        "error": {"code": code, "message": message, **(details or {})},
+        "exit_code": 1,
+    }
+    return DocketError(message, payload=payload)
+
+
+def preview_task(
+    task_name: str,
+    *,
+    inputs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Create a deterministic, expiring effect plan for a typed invocation."""
+    config = _config()
+    (
+        task_cls,
+        task,
+        task_config,
+        invocation_inputs,
+        effective_config,
+        contract_fields,
+    ) = _prepare_invocation(config, task_name, inputs)
+    if not bool(getattr(task_cls, "preview_supported", True)):
+        raise _policy_failure(
+            task_name,
+            contract_fields,
+            code="preview_not_supported",
+            message=f"Task '{task_name}' does not support preview",
+        )
+
+    try:
+        effects = resolve_effects(
+            _declared_effects(task_cls),
+            inputs=invocation_inputs,
+            config=effective_config,
+        )
+        policy_decision = evaluate_policy(effects, config.get("policy"))
+    except PolicyError as exc:
+        raise _policy_failure(
+            task_name,
+            contract_fields,
+            code="invalid_effect_or_policy",
+            message=str(exc),
+        ) from exc
+
+    try:
+        result = task.dry_run(effective_config)
+    except Exception as exc:
+        result = TaskResult(
+            ok=False,
+            summary=f"Preview raised unexpected error: {exc}",
+            dry_run=True,
+        )
+    try:
+        validate_json_schema(
+            task_name,
+            result.details,
+            getattr(task_cls, "output_schema", {}),
+            kind="output",
+        )
+    except SchemaError as exc:
+        result = TaskResult(
+            ok=False,
+            summary=str(exc),
+            details={"error": exc.payload(
+                task_name=task_name,
+                contract_version=contract_fields["contract_version"],
+            )["error"]},
+            dry_run=True,
+        )
+    result = _sanitize_task_result(result, effective_config, dry_run=True)
+    if not result.ok:
+        policy_decision = {
+            **policy_decision,
+            "decision": "deny",
+            "reasons": [*policy_decision["reasons"], "task preview failed"],
+        }
+
+    policy = config.get("policy", {})
+    ttl_seconds = float(policy.get("approval_ttl_seconds", 900))
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+    safe_inputs = sanitize_with_config(invocation_inputs, effective_config)
+    safe_effects = sanitize_with_config(effects, effective_config)
+    preview_result = {
+        "ok": result.ok,
+        "summary": result.summary,
+        "details": result.details,
+        "dry_run": True,
+        "exit_code": result.exit_code,
+    }
+    with StateStore(config["state_dir"]) as state:
+        preview = state.create_preview(
+            task_name=task_name,
+            task_version=contract_fields["task_version"],
+            contract_version=contract_fields["contract_version"],
+            policy_version=policy_decision["policy_version"],
+            policy_hash=policy_decision["policy_hash"],
+            policy_decision=policy_decision["decision"],
+            input_hash=canonical_hash(invocation_inputs),
+            config_hash=canonical_hash(sanitize_with_config(task_config, task_config)),
+            inputs=safe_inputs,
+            effects=safe_effects,
+            preview_result=preview_result,
+            expires_at=expires_at,
+        )
+    return {
+        **contract_fields,
+        "ok": result.ok and policy_decision["decision"] != "deny",
+        "status": "previewed" if policy_decision["decision"] != "deny" else "denied",
+        "task": task_name,
+        "preview_id": preview["preview_id"],
+        "created_at": preview["created_at"],
+        "expires_at": preview["expires_at"],
+        "inputs": safe_inputs,
+        "effects": safe_effects,
+        "policy": policy_decision,
+        "approval_required": policy_decision["decision"] == "approval_required",
+        "preview": preview_result,
+        "exit_code": 0 if policy_decision["decision"] != "deny" else 1,
+    }
+
+
+def approve_task_preview(preview_id: str, *, approved_by: str) -> dict[str, Any]:
+    """Record an operator approval for one exact, unexpired preview."""
+    config = _config()
+    try:
+        with StateStore(config["state_dir"]) as state:
+            preview = state.approve_preview(preview_id, approved_by=approved_by)
+    except StateError as exc:
+        raise DocketError(str(exc)) from exc
+    return sanitize_with_config(
+        {
+            "ok": True,
+            "status": "approved",
+            "preview_id": preview_id,
+            "task": preview["task_name"],
+            "approved_at": preview["approved_at"],
+            "approved_by": preview["approved_by"],
+            "expires_at": preview["expires_at"],
+            "contract_version": preview["contract_version"],
+            "task_version": preview["task_version"],
+            "exit_code": 0,
+        },
+        config,
+    )
+
+
+def _authorize_execution(
+    *,
+    state: StateStore,
+    config: dict[str, Any],
+    task_name: str,
+    task_cls: type[Any],
+    task_config: dict[str, Any],
+    invocation_inputs: dict[str, Any],
+    effective_config: dict[str, Any],
+    contract_fields: dict[str, str],
+    preview_id: str | None,
+) -> dict[str, Any]:
+    try:
+        effects = resolve_effects(
+            _declared_effects(task_cls),
+            inputs=invocation_inputs,
+            config=effective_config,
+        )
+        decision = evaluate_policy(effects, config.get("policy"))
+    except PolicyError as exc:
+        raise _policy_failure(
+            task_name,
+            contract_fields,
+            code="invalid_effect_or_policy",
+            message=str(exc),
+        ) from exc
+    if decision["decision"] == "deny":
+        raise _policy_failure(
+            task_name,
+            contract_fields,
+            code="policy_denied",
+            message=f"Policy denied execution of task '{task_name}'",
+            details={"reasons": decision["reasons"]},
+        )
+
+    preview_required = bool(config.get("policy", {}).get("enforce_preview", False))
+    preview_required = preview_required or decision["decision"] == "approval_required"
+    if not preview_id:
+        if preview_required:
+            raise _policy_failure(
+                task_name,
+                contract_fields,
+                code="preview_required",
+                message=f"Task '{task_name}' requires an approved preview",
+            )
+        return {
+            "preview_id": None,
+            "effects": sanitize_with_config(effects, effective_config),
+            "policy": decision,
+        }
+
+    preview = state.get_preview(preview_id)
+    if preview is None:
+        raise _policy_failure(
+            task_name,
+            contract_fields,
+            code="preview_not_found",
+            message=f"Preview '{preview_id}' was not found",
+        )
+    checks = {
+        "task": preview["task_name"] == task_name,
+        "task_version": preview["task_version"] == contract_fields["task_version"],
+        "contract_version": preview["contract_version"] == contract_fields["contract_version"],
+        "policy": preview["policy_hash"] == decision["policy_hash"],
+        "inputs": preview["input_hash"] == canonical_hash(invocation_inputs),
+        "config": preview["config_hash"]
+        == canonical_hash(sanitize_with_config(task_config, task_config)),
+        "effects": preview["effects"] == sanitize_with_config(effects, effective_config),
+    }
+    changed = [name for name, matches in checks.items() if not matches]
+    if preview["expired"]:
+        changed.append("expiry")
+    if preview["used_at"]:
+        changed.append("already_used")
+    if not preview["preview_result"].get("ok", False):
+        changed.append("preview_result")
+    if changed:
+        raise _policy_failure(
+            task_name,
+            contract_fields,
+            code="preview_mismatch",
+            message=f"Preview '{preview_id}' is no longer valid",
+            details={"changed": changed},
+        )
+    if decision["decision"] == "approval_required" and not preview["approved_at"]:
+        raise _policy_failure(
+            task_name,
+            contract_fields,
+            code="approval_required",
+            message=f"Preview '{preview_id}' requires operator approval",
+        )
+    state.mark_preview_used(preview_id)
+    return {
+        "preview_id": preview_id,
+        "effects": sanitize_with_config(effects, effective_config),
+        "policy": decision,
+    }
+
+
 def run_task(
     task_name: str,
     *,
@@ -958,6 +1554,10 @@ def run_task(
     existing_run_id: str | None = None,
     skip_daily_guard: bool = False,
     spawn_async: Callable[..., subprocess.Popen[bytes]] | None = None,
+    inputs: dict[str, Any] | None = None,
+    preview_id: str | None = None,
+    caller_context: dict[str, Any] | None = None,
+    delegation_token: str | None = None,
 ) -> dict[str, Any]:
     """Execute a task and return a structured result.
 
@@ -970,19 +1570,58 @@ def run_task(
     """
     spawn = spawn_async or spawn_async_run
     config = _config()
-    registry = _registry(config)
-
-    try:
-        task_cls = registry.get(task_name)
-    except RegistryError as exc:
-        raise DocketError(str(exc)) from exc
-
-    task = task_cls()
-    task_config = get_task_config(config, task_name)
-    try:
-        validate_task_schema(task_name, task_config, getattr(task_cls, "schema", {}))
-    except SchemaError as exc:
-        raise DocketError(str(exc)) from exc
+    (
+        task_cls,
+        task,
+        task_config,
+        invocation_inputs,
+        effective_config,
+        contract_fields,
+    ) = _prepare_invocation(config, task_name, inputs)
+    contract_version = contract_fields["contract_version"]
+    signing_key = _receipt_signing_key(config)
+    authorization: dict[str, Any] | None = None
+    if existing_run_id:
+        if not delegation_token:
+            raise _policy_failure(
+                task_name,
+                contract_fields,
+                code="delegation_required",
+                message="Async child execution requires a one-time delegation token",
+            )
+        try:
+            with StateStore(config["state_dir"]) as delegation_state:
+                delegation = delegation_state.consume_delegation(
+                    existing_run_id,
+                    task_name=task_name,
+                    token_hash=canonical_hash(delegation_token),
+                    input_hash=canonical_hash(invocation_inputs),
+                    config_hash=canonical_hash(
+                        sanitize_with_config(task_config, task_config)
+                    ),
+                )
+        except StateError as exc:
+            raise _policy_failure(
+                task_name,
+                contract_fields,
+                code="invalid_delegation",
+                message=str(exc),
+            ) from exc
+        authorization = delegation.get("authorization")
+        caller_context = delegation.get("caller_context") or caller_context
+    elif not dry_run:
+        with StateStore(config["state_dir"]) as authorization_state:
+            authorization = _authorize_execution(
+                state=authorization_state,
+                config=config,
+                task_name=task_name,
+                task_cls=task_cls,
+                task_config=task_config,
+                invocation_inputs=invocation_inputs,
+                effective_config=effective_config,
+                contract_fields=contract_fields,
+                preview_id=preview_id,
+            )
 
     if not existing_run_id:
         deps_ok, dep_results, skip_reason = _run_dependencies(
@@ -1003,6 +1642,7 @@ def run_task(
                     status="skipped",
                 )
             return {
+                **contract_fields,
                 "ok": False,
                 "status": "skipped",
                 "task": task_name,
@@ -1023,6 +1663,7 @@ def run_task(
                 now = datetime.now(timezone.utc)
                 if last.date() == now.date():
                     return {
+                        **contract_fields,
                         "skipped": True,
                         "reason": "already_ran_today",
                         "task": task_name,
@@ -1031,10 +1672,28 @@ def run_task(
 
         if async_mode:
             recommendation = _poll_recommendation(duration_stats)
+            child_token = secrets.token_urlsafe(32)
+            safe_context = sanitize_with_config(
+                normalize_context(caller_context),
+                effective_config,
+            )
+            delegation_record = {
+                "token_hash": canonical_hash(child_token),
+                "input_hash": canonical_hash(invocation_inputs),
+                "config_hash": canonical_hash(
+                    sanitize_with_config(task_config, task_config)
+                ),
+                "authorization": authorization,
+                "caller_context": safe_context,
+            }
             run_record = state.start_run(
                 task_name,
                 summary="Task started asynchronously",
-                details={"mode": "async", **recommendation},
+                details={
+                    "mode": "async",
+                    "delegation": delegation_record,
+                    **recommendation,
+                },
                 dry_run=dry_run,
             )
             log_path = _log_path(config, run_record["run_id"])
@@ -1044,6 +1703,9 @@ def run_task(
                     run_id=run_record["run_id"],
                     dry_run=dry_run,
                     force=force,
+                    inputs=invocation_inputs,
+                    delegation_token=child_token,
+                    caller_context=safe_context,
                     log_path=log_path,
                 )
             except OSError as exc:
@@ -1065,10 +1727,23 @@ def run_task(
                     "mode": "async",
                     "pid": proc.pid,
                     "log_path": str(log_path),
+                    "delegation": delegation_record,
                     **recommendation,
                 },
             )
+            state.add_events(
+                run_record["run_id"],
+                [
+                    lifecycle_event(
+                        "run.started",
+                        message=f"Started task '{task_name}' asynchronously",
+                        data={"run_id": run_record["run_id"], "pid": proc.pid},
+                        timestamp=run_record["started_at"],
+                    )
+                ],
+            )
             payload: dict[str, Any] = {
+                **contract_fields,
                 "ok": True,
                 "status": "running",
                 "task": task_name,
@@ -1082,13 +1757,15 @@ def run_task(
                 "exit_code": 0,
                 **recommendation,
             }
+            if authorization:
+                payload["authorization"] = authorization
             if duration_stats.get("sample_size", 0) > 0:
                 payload["typical_duration"] = duration_stats
             return payload
 
         lock: LockFile | None = None
         if not force:
-            lock = LockFile(task_name=task_name)
+            lock = LockFile(task_name=task_name, locks_dir=config["locks_dir"])
             if lock.is_locked():
                 lock.clean_stale()
                 if not lock.acquire():
@@ -1107,6 +1784,7 @@ def run_task(
                             status="failed",
                         )
                     return {
+                        **contract_fields,
                         "ok": False,
                         "error": msg,
                         "task": task_name,
@@ -1125,6 +1803,7 @@ def run_task(
                             status="failed",
                         )
                     return {
+                        **contract_fields,
                         "ok": False,
                         "error": msg,
                         "task": task_name,
@@ -1134,8 +1813,8 @@ def run_task(
 
         try:
             started_at = datetime.now(timezone.utc)
-            max_retries = int(task_config.get("retry", 0))
-            backoff_base = float(task_config.get("backoff_base", 2.0))
+            max_retries = int(effective_config.get("retry", 0))
+            backoff_base = float(effective_config.get("backoff_base", 2.0))
             retry_count = 0
             result: TaskResult | None = None
             hook_results: list[tuple[str, int, str, str]] | None = None
@@ -1147,7 +1826,7 @@ def run_task(
 
             try:
                 if dry_run:
-                    result = task.dry_run(task_config)
+                    result = task.dry_run(effective_config)
                 elif max_retries > 0:
                     attempt_counter = [0]
 
@@ -1157,7 +1836,7 @@ def run_task(
                             super().__init__(result.summary)
 
                     def _run_and_track() -> TaskResult:
-                        res = task.run(task_config)
+                        res = task.run(effective_config)
                         if res.ok:
                             return res
                         attempt_counter[0] += 1
@@ -1173,7 +1852,7 @@ def run_task(
                         result = exc.result
                     retry_count = attempt_counter[0]
                 else:
-                    result = task.run(task_config)
+                    result = task.run(effective_config)
 
             except Exception as exc:
                 result = TaskResult(ok=False, summary=f"Task raised unexpected error: {exc}")
@@ -1181,6 +1860,24 @@ def run_task(
                 _restore_env(env_snapshot)
 
             assert result is not None
+            try:
+                validate_json_schema(
+                    task_name,
+                    result.details,
+                    getattr(task_cls, "output_schema", {}),
+                    kind="output",
+                )
+            except SchemaError as exc:
+                result = TaskResult(
+                    ok=False,
+                    summary=str(exc),
+                    details={"error": exc.payload(
+                        task_name=task_name,
+                        contract_version=contract_version,
+                    )["error"]},
+                    dry_run=dry_run,
+                )
+            result = _sanitize_task_result(result, effective_config)
 
             if existing_run_id:
                 run_record = state.complete_run(
@@ -1199,8 +1896,6 @@ def run_task(
                     dry_run=result.dry_run,
                     started_at=started_at,
                 )
-            _record_result_events(state, run_record, result)
-
             try:
                 hooks = Hooks(task_config)
                 hook_type = "on_success" if result.ok else "on_failure"
@@ -1213,6 +1908,7 @@ def run_task(
                 hook_results = None
 
             payload = {
+                **contract_fields,
                 "ok": result.ok,
                 "status": "succeeded" if result.ok else "failed",
                 "summary": result.summary,
@@ -1225,7 +1921,15 @@ def run_task(
                 "started_at": run_record["started_at"],
                 "finished_at": run_record["finished_at"],
                 "duration_seconds": run_record["duration_seconds"],
+                "wake_agent": result.wake_agent,
+                "severity": result.severity,
+                "reason": result.reason,
+                "evidence": result.evidence,
+                "recommended_action": result.recommended_action,
+                "wakeAgent": result.wake_agent,
             }
+            if authorization:
+                payload["authorization"] = authorization
             if duration_stats.get("sample_size", 0) > 0:
                 payload["typical_duration"] = duration_stats
             if hook_results:
@@ -1233,6 +1937,63 @@ def run_task(
                     {"command": cmd, "exit_code": ec, "stdout": out, "stderr": err}
                     for cmd, ec, out, err in hook_results
                 ]
+            approval = None
+            if authorization and authorization.get("preview_id"):
+                preview = state.get_preview(str(authorization["preview_id"]))
+                if preview:
+                    approval = {
+                        "preview_id": preview["preview_id"],
+                        "approved_at": preview["approved_at"],
+                        "approved_by": preview["approved_by"],
+                        "expires_at": preview["expires_at"],
+                    }
+            receipt_payload = build_receipt_payload(
+                task_name=task_name,
+                task_cls=task_cls,
+                task_config=sanitize_with_config(task_config, task_config),
+                effective_config=effective_config,
+                invocation_inputs=invocation_inputs,
+                contract_fields=contract_fields,
+                authorization=authorization,
+                approval=approval,
+                caller_context=caller_context,
+                retry_count=retry_count,
+                run_record=run_record,
+                result={
+                    "ok": payload["ok"],
+                    "status": payload["status"],
+                    "summary": payload["summary"],
+                    "details": payload["details"],
+                    "exit_code": payload["exit_code"],
+                    "wake_agent": payload["wake_agent"],
+                    "severity": payload["severity"],
+                    "reason": payload["reason"],
+                    "evidence": payload["evidence"],
+                    "recommended_action": payload["recommended_action"],
+                },
+            )
+            receipt = state.append_receipt(
+                run_id=run_record["run_id"],
+                payload=sanitize_with_config(receipt_payload, effective_config),
+                signing_key=signing_key,
+            )
+            payload["receipt"] = receipt
+            wake_delivery = sanitize_with_config(
+                deliver_wake(config, payload),
+                effective_config,
+            )
+            payload["wake_delivery"] = wake_delivery
+            _record_lifecycle_events(
+                state,
+                run_record,
+                result,
+                retry_count=retry_count,
+                authorization=authorization,
+                receipt=receipt,
+                wake_delivery=wake_delivery,
+                include_task_events=existing_run_id is None,
+                include_start=existing_run_id is None,
+            )
             return payload
         finally:
             if lock is not None:

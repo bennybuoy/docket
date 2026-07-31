@@ -148,6 +148,7 @@ class Registry:
                     and attr is not BaseTask
                     and not getattr(attr, "__abstractmethods__", set())
                 ):
+                    setattr(attr, "_docket_source_path", str(py_file.resolve()))
                     results.append(attr)
 
         return results

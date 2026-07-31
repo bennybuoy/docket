@@ -35,22 +35,35 @@ status without requiring the agent to re-run or inspect shell logs.
 - Stream async command-task JSONL events into the event table while the process
   is still running.
 - Add `docket events --follow` as a structured progress stream.
+- Ship and protocol-test a minimal MCP 2.x stdio adapter.
+- Add Linux and Windows CI plus clean-wheel install/start smoke tests.
+- Sanitize secrets consistently at agent-facing boundaries.
+- Add versioned JSON Schema invocation/output contracts across CLI, Python API,
+  and MCP, including defaults and structured schema failures.
+- Add structured effect plans, profile policy constraints, expiring exact
+  previews, operator approval, single-use execution, and bypass tests.
+- Add hash-chained, optionally HMAC-signed provenance receipts with caller,
+  code, policy, approval, result, artifact checksums, export, and verification.
+- Add versioned lifecycle events, resumable cursors, structured escalation,
+  one-time async delegation, and a Hermes wakeAgent delivery bridge.
+- Add separate observe and execute MCP profiles plus Hermes, Codex, Claude Code,
+  OpenClaw, CLI, and Python guides.
+- Add a shared CLI/Python/MCP conformance fixture for contracts, policy bindings,
+  receipts, events, and wake decisions.
+- Add inert, checksum-verified task packages with update permission/contract
+  previews.
+- Add bounded Hermes backup verification, restore rehearsal, gateway diagnosis,
+  configuration diff, service health, and restart operations.
 
 ## Essential
 
 - Add per-task custom validation hooks for third-party tasks.
 
-## Next
-
-- Ship a minimal MCP server as an optional adapter over Docket capabilities.
-- Add launch smoke tests that install Docket into a clean virtual environment.
-
 ## Later
 
 - Parse live progress from `rclone --progress` and `rsync --info=progress2`.
-- Emit JSONL progress events for dashboards, MCP adapters, and agent monitors.
-- Add completion hooks with structured `DOCKET_*` environment variables.
-- Ship an MCP server as an optional adapter over the Docket CLI/state database.
+- Add cryptographic publisher identity and remote package transport after local
+  package provenance and checksum workflows have production use.
 
 ## MCP Relationship
 

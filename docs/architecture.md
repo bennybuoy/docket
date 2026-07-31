@@ -1,51 +1,48 @@
 # Architecture
 
-## Overview
-
-Docket is a plugin-based CLI tool where each task is a Python class implementing the `BaseTask` ABC.
+Docket is a deterministic execution layer for agents and operators. The CLI,
+Python API, and MCP stdio adapter are interfaces over the same core; task
+execution, validation, locking, state, and sanitization remain in-process and
+interface-independent.
 
 ## Components
 
-### Task Interface (`task.py`)
+- `task.py`: `BaseTask` contract and frozen `TaskResult`.
+- `config.py`: profile-aware YAML loading and validation. Relative default
+  state, task, log, and lock locations follow the selected config profile.
+- `registry.py`: built-in entry points in the `docket.tasks` group plus Python
+  drop-ins from `tasks_dir` and verified declarative package tasks.
+- `packages.py`: inert package inspection/install, checksum validation, and
+  permission/contract update previews.
+- `core.py`: discovery, synchronous/asynchronous execution, retries, locks,
+  policy gates, history, logs, events, receipts, hooks, cancellation, and
+  agent-safe output.
+- `policy.py`: resolved effect evaluation and stable approval bindings.
+- `receipts.py`: provenance payloads, artifact checksums, and verification.
+- `events.py`, `wake.py`: lifecycle envelopes and escalation-only wake delivery.
+- `state.py`: SQLite latest state, immutable run history, previews, one-use
+  approvals, delegated child tokens, hash-chained receipts, and run events.
+- `security.py`: centralized fail-closed redaction for agent-facing values.
+- `cli.py`, `api.py`, `mcp_server.py`: human, programmatic, and MCP adapters.
 
-- **`TaskResult`**: Frozen dataclass with `ok`, `summary`, `details`, `dry_run` fields. Maps to exit codes.
-- **`BaseTask`**: ABC requiring `name`, `description`, `run()`, and `dry_run()`. Validates at subclass creation time.
+## Data flow
 
-### Config (`config.py`)
-
-- Loads `~/.docket/config.yaml` with YAML.
-- Merges file values over sensible defaults.
-- Expands `~` and `$ENV_VARS` in paths.
-- Per-task config accessed via `get_task_config()`.
-
-### Registry (`registry.py`)
-
-- Two discovery sources: entry points (`docket.transactions` group) and filesystem drop-in directory (`~/.docket/tasks/`).
-- Entry points win on name collision.
-- Results are cached; call `refresh()` to re-scan.
-
-### State (`state.py`)
-
-- SQLite database at `~/.docket/state.db`.
-- Stores one record per task: `last_run`, `exit_code`, `summary`, `details`, `dry_run`.
-- Upsert semantics — recording always replaces the previous entry.
-
-### Logging (`logging.py`)
-
-- Dual-mode: human-readable (with optional ANSI colours) or JSON lines.
-- JSON mode emits one JSON object per log line on stderr.
-- Controlled via `--json` flag and `-v` / `-vv` verbosity.
-
-### CLI (`cli.py`)
-
-Click-based with subcommands: `list`, `run`, `status`, `describe`, `doctor`.
-
-## Data Flow
-
+```text
+Agent/operator -> CLI | Python API | MCP
+                        |
+                        v
+                 Core + policy gates
+                  |      |       |
+             Registry  Config   Lock
+                  |              |
+                  v              v
+                Task -------> TaskResult
+                                  |
+                  State / logs / events / receipts
+                                  |
+                       Sanitized interface result
 ```
-User/Agent → CLI → Registry (discover task) → Task.run() / Task.dry_run()
-                    ↓                              ↓
-                 Config (load YAML)          TaskResult
-                    ↓                              ↓
-                 State (record outcome)     Output (human/JSON) + exit code
-```
+
+In `--json` mode, the result envelope is emitted on stdout. Diagnostic logging
+uses stderr. MCP uses newline-delimited JSON-RPC over stdio, so application code
+must never write non-protocol output to stdout while that adapter is running.

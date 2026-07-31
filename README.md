@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
-  <a href="tests/"><img src="https://img.shields.io/badge/tests-321%20passing-brightgreen.svg" alt="Tests"></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/tests-395%20passing-brightgreen.svg" alt="Tests"></a>
   <a href="https://pypi.org/project/docket-cli/"><img src="https://img.shields.io/pypi/v/docket-cli.svg" alt="PyPI"></a>
 </p>
 
@@ -111,6 +111,9 @@ docket cancel <run_id>        # terminate a running async task
 | `docket list` | List all discovered tasks and their last run status |
 | `docket new-task <task>` | Scaffold a drop-in task in `tasks_dir` |
 | `docket run <task>` | Execute a task (`--dry-run` to preview, `--force` to bypass guards) |
+| `docket preview <task>` | Resolve exact effects and issue an expiring preview ID |
+| `docket approve <preview_id>` | Operator approval for one exact preview |
+| `docket execute <task> --preview-id <id>` | Execute approved inputs without a force bypass |
 | `docket run <task> --async` | Start a task in the background and return a durable run ID |
 | `docket status [<task>]` | Show last run status for all tasks or a specific task |
 | `docket status --run-id <id>` | Show a specific historical run |
@@ -125,6 +128,15 @@ docket cancel <run_id>        # terminate a running async task
 | `docket install [<task>]` | Generate systemd timer + service units for scheduled tasks (`--list` to preview) |
 | `docket configure` | Open config in `$EDITOR` with YAML validation on save |
 | `docket doctor` | Self-diagnostic: checks config, state DB, and task discovery |
+| `docket mcp` | Run the optional MCP 2.x stdio adapter |
+| `docket receipt show <id>` | Inspect a provenance receipt by receipt or run ID |
+| `docket receipt verify <id>` | Verify receipt chain/signature and current artifacts |
+| `docket receipt export <id> --output <file>` | Export receipt JSON without overwriting files |
+| `docket package inspect <path>` | Validate a task-package manifest and checksums without execution |
+| `docket package install <path>` | Copy a verified package without executing package code |
+| `docket package update <path>` | Preview package permission and contract changes (`--apply` to update) |
+| `docket package list` | List installed packages and integrity state |
+| `docket package remove <name> --yes` | Remove one exactly named package |
 
 All commands support `--json` for structured output and `-v` / `-vv` for logging.
 
@@ -138,8 +150,9 @@ docket --json capabilities
 
 The response includes the Docket version, `agent_contract_version`, configured
 state/log/task directories, available commands, and every discovered task with
-its description, resolved config, inputs, outputs, schema, required
-environment variables, and safety flags:
+its versioned contract, invocation and output schemas, examples, defaults,
+declared effects, credential names, preview support, resolved config, and
+safety metadata:
 
 ```json
 {
@@ -149,10 +162,18 @@ environment variables, and safety flags:
   "tasks": [
     {
       "name": "hbackup",
+      "contract_version": "docket.task/v1",
+      "task_version": "1",
       "description": "Back up Hermes/OpenClaw state with hbackup",
       "inputs": {"action": "hbackup action: backup, auto, list, upload, or setup-drive"},
       "outputs": {"archive_path": "Archive path reported by hbackup"},
-      "schema": {},
+      "input_schema": {},
+      "output_schema": {},
+      "examples": [],
+      "defaults": {},
+      "effects": [],
+      "required_credentials": [],
+      "preview_supported": true,
       "required_env": [],
       "network": true,
       "destructive": false
@@ -163,6 +184,56 @@ environment variables, and safety flags:
 
 Use `docket --json describe <task>` for a focused view before running an
 unfamiliar task.
+
+Tasks with an `input_schema` accept validated invocation-time JSON without a
+config edit:
+
+```bash
+docket --json run health-check --dry-run \
+  --inputs '{"checks":["disk"],"disk_threshold_pct":85}'
+```
+
+The Python API uses `run_task("health-check", inputs={...})`; MCP exposes the
+same object as the `inputs` field on `docket_run_task` and
+`docket_run_task_async`. All three routes use JSON Schema 2020-12, apply
+declared defaults, reject undeclared fields, and return
+`contract_version: docket.task/v1`. A task's `output_schema` validates
+`TaskResult.details`; violations become explicit failed results.
+
+### MCP adapter
+
+Install the optional protocol adapter and register `docket-mcp` (or `docket
+mcp`) as a stdio MCP server:
+
+```bash
+python -m pip install "docket-cli[mcp]"
+docket-mcp --profile observe
+```
+
+The default `observe` profile does not register preview, execution, async, or
+cancellation tools, so a client cannot call authority it was not granted. The
+explicit `--profile execute` profile adds those tools but never exposes approval
+or the CLI's `--force` bypass. Destructive execution is denied unless the server
+operator explicitly sets `DOCKET_MCP_ALLOW_DESTRUCTIVE=1`, and policy remains a
+separate fail-closed gate. Agent-facing MCP responses and errors are sanitized
+using the active Docket profile before they leave the process.
+
+Hermes one-command setup:
+
+```bash
+hermes mcp add docket --command docket-mcp --args --profile observe
+```
+
+See the [cross-agent integration matrix](docs/integrations/README.md) for Hermes,
+Codex, Claude Code, OpenClaw, CLI, and Python setup and authority guidance.
+
+See [Trusted task packages](docs/trusted-packages.md) for the inert install and
+update-preview contract, and [Initial Hermes operations](docs/hermes-operations.md)
+for backup verification, restore rehearsal, gateway diagnostics, configuration
+diff, service health, and bounded restart.
+
+See [Security boundary](docs/security.md) for the trust model, redaction scope,
+and the distinction between human and agent-facing execution controls.
 
 ### Agent run receipts
 
@@ -192,6 +263,20 @@ Async child output is captured under `logs_dir`, and agents can read it with
 --json` for parsed JSONL events, and `docket events <run_id> --follow` to watch
 structured command-task events as they arrive.
 
+All task implementations emit `docket.event/v1` lifecycle envelopes:
+`run.started`, `progress`, `artifact.produced`, `warning`,
+`approval.accepted`, `run.retry`, `run.completed`,
+`verification.completed`, and `escalation.required`. Resume without replaying
+old events using `docket --json events <run_id> --after <event_index>` or the
+`after_cursor` API/MCP field.
+
+Terminal results include `wake_agent`/Hermes-compatible `wakeAgent`, `severity`,
+`reason`, `evidence`, and `recommended_action`. Deterministic success sets
+`wakeAgent: false` and never invokes the configured bridge. Failures default to
+a conservative escalation. Approval-bound async runs use a one-time token bound
+to task, inputs, redacted config, and the pre-approved policy decision; the
+token is consumed atomically by the child process.
+
 ## Configuration
 
 Configuration lives in `~/.docket/config.yaml`. The full schema:
@@ -201,6 +286,27 @@ Configuration lives in `~/.docket/config.yaml`. The full schema:
 state_dir: ~/.docket/state.db       # SQLite database for run history
 tasks_dir: ~/.docket/tasks          # Drop-in directory for custom task .py files
 logs_dir: ~/.docket/logs            # Captured logs for async task runs
+locks_dir: ~/.docket/locks          # Per-task cross-process lock files
+
+policy:
+  version: site-v1
+  approval_risk: high               # low, medium, high, or critical
+  enforce_preview: false            # true for strict agent execution profiles
+  approval_ttl_seconds: 900
+  allowed_network_domains: [api.example.com]
+  allowed_filesystem_roots: [/srv/agent-data]
+  allowed_processes: [hbackup, systemctl]
+  allowed_services: [hermes]
+  allowed_credentials: [BACKUP_TOKEN]
+  allow_privilege: false
+
+receipts:
+  signing_key_env: DOCKET_RECEIPT_SIGNING_KEY  # optional HMAC key; value is never stored
+
+wake_agent:
+  adapter: hermes
+  command: [hermes-wake-bridge, --stdin]  # receives JSON only when wakeAgent=true
+  timeout_seconds: 10
 
 # Per-task configuration under "tasks"
 tasks:
@@ -251,7 +357,7 @@ All other keys are passed directly to the task's `run()` / `dry_run()` as the `c
 ### Config validation
 
 Docket validates shared config before commands run. Top-level `state_dir`,
-`tasks_dir`, and `logs_dir` must be strings; `tasks` must be a mapping; task
+`tasks_dir`, `logs_dir`, and `locks_dir` must be strings; `tasks` must be a mapping; task
 configs must be mappings.
 
 Shared per-task keys are typed:
@@ -286,6 +392,50 @@ Built-in tasks get extra validation:
 
 Unknown keys on custom tasks are allowed so task plugins can define their own
 configuration contract.
+
+### Policy-bound preview and execution
+
+Tasks declare structured effects such as filesystem paths, network domains,
+processes, services, credential names, privilege, cost, duration, concurrency,
+cooldown, and resources. Docket resolves effect templates only after typed
+inputs validate, then applies the active profile policy:
+
+```bash
+docket --json preview my-operation --inputs '{"target":"/srv/agent-data/item"}'
+docket --json approve <preview_id> --approved-by operator:alice
+docket --json execute my-operation --preview-id <preview_id> \
+  --inputs '{"target":"/srv/agent-data/item"}'
+```
+
+Approvals bind task/contract versions, policy version and hash, exact input and
+redacted-config hashes, resolved effects, and expiry. Changed, expired, failed,
+denied, unapproved, or previously used previews are rejected. `--force` cannot
+bypass this gate. MCP exposes preview and execute but deliberately does not
+expose approval; approval remains an operator-side control. See
+[Policy and approvals](docs/policy.md).
+
+### Provenance receipts
+
+Every completed synchronous run returns and stores a `docket.receipt/v1`
+receipt. It records caller/session correlation, task and executable hashes,
+redacted-config and input hashes, policy/approval, attempts and timing, the
+redacted result, declared artifacts and checksums, and verification state.
+Receipts form an append-only SHA-256 chain. When `receipts.signing_key_env` is
+configured they also carry an HMAC-SHA256 signature; a missing configured key
+blocks execution before task code runs.
+
+```bash
+docket --json run health-check \
+  --context '{"caller_id":"agent:hermes","session_id":"session-42"}'
+docket receipt show <receipt_id>
+docket receipt verify <receipt_id>
+docket receipt export <receipt_id> --output receipt.json
+```
+
+Tasks declare artifacts in `TaskResult.details.artifacts` as paths or objects
+with `path`, optional `kind`, and optional expected `sha256`. Docket hashes file
+artifacts at completion and verification re-hashes them later. See
+[Receipts and verification](docs/receipts.md).
 
 Command tasks (`type: command`) get extra validation:
 
@@ -461,7 +611,7 @@ Agent workflow:
 ```bash
 docket --json describe hbackup
 docket --json run hbackup --dry-run
-docket --json run hbackup --async --force
+docket --json run hbackup --async
 docket logs <run_id> --follow
 docket --json status --run-id <run_id>
 ```

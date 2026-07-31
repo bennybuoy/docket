@@ -244,7 +244,7 @@ class TestRunLockIntegration:
         docket_env: Path,
     ) -> None:
         """Acquiring a lock should cause a second run to report 'already running'."""
-        lock = LockFile(task_name="health-check")
+        lock = LockFile(task_name="health-check", locks_dir=docket_env / "locks")
         lock.path.parent.mkdir(parents=True, exist_ok=True)
         acquired = lock.acquire()
         assert acquired, "failed to acquire lock in test setup"
@@ -282,7 +282,7 @@ class TestRunLockIntegration:
     ) -> None:
         """``--force`` should bypass lock acquisition and still run the task."""
         # Write a stale lock (dead PID) so the lock check sees it's locked.
-        lock = LockFile(task_name="health-check")
+        lock = LockFile(task_name="health-check", locks_dir=docket_env / "locks")
         lock.path.parent.mkdir(parents=True, exist_ok=True)
         lock.path.write_text("pid=999999999\ntimestamp=2025-01-01T00:00:00\n")
 
@@ -302,7 +302,7 @@ class TestRunLockIntegration:
         docket_env: Path,
     ) -> None:
         """A stale lock (dead PID) should be cleaned, and the run should succeed."""
-        lock = LockFile(task_name="health-check")
+        lock = LockFile(task_name="health-check", locks_dir=docket_env / "locks")
         lock.path.parent.mkdir(parents=True, exist_ok=True)
         # Write a lock file with a PID that doesn't exist
         lock.path.write_text("pid=999999999\ntimestamp=2025-01-01T00:00:00\n")

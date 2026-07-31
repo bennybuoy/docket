@@ -31,7 +31,16 @@ def _wrap(call):
         return call()
     except DocketError as exc:
         message = exc.message or str(exc) or "Docket command failed"
-        raise DocketAPIError(message, exit_code=exc.exit_code, payload=exc.payload) from exc
+        payload = exc.payload
+        if not isinstance(payload, dict):
+            payload = {
+                "ok": False,
+                "status": "rejected",
+                "error": {"code": "docket_error", "message": message},
+                "contract_version": "docket.task/v1",
+                "exit_code": exc.exit_code,
+            }
+        raise DocketAPIError(message, exit_code=exc.exit_code, payload=payload) from exc
 
 
 def list_tasks() -> list[dict[str, Any]]:
@@ -42,14 +51,76 @@ def describe_task(task_name: str) -> dict[str, Any]:
     return _wrap(lambda: core.describe_task(task_name))
 
 
-def run_task(task_name: str, *, dry_run: bool = False, force: bool = False) -> dict[str, Any]:
-    payload = _wrap(lambda: core.run_task(task_name, dry_run=dry_run, force=force))
+def run_task(
+    task_name: str,
+    *,
+    dry_run: bool = False,
+    inputs: dict[str, Any] | None = None,
+    preview_id: str | None = None,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    caller_context = {"interface": "python", **(context or {})}
+    payload = _wrap(
+        lambda: core.run_task(
+            task_name,
+            dry_run=dry_run,
+            force=False,
+            inputs=inputs,
+            preview_id=preview_id,
+            caller_context=caller_context,
+        )
+    )
     return _check_run_payload(payload)
 
 
-def run_task_async(task_name: str, *, dry_run: bool = False, force: bool = False) -> dict[str, Any]:
+def run_task_async(
+    task_name: str,
+    *,
+    dry_run: bool = False,
+    inputs: dict[str, Any] | None = None,
+    preview_id: str | None = None,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    caller_context = {"interface": "python", **(context or {})}
     payload = _wrap(
-        lambda: core.run_task(task_name, dry_run=dry_run, force=force, async_mode=True)
+        lambda: core.run_task(
+            task_name,
+            dry_run=dry_run,
+            force=False,
+            async_mode=True,
+            inputs=inputs,
+            preview_id=preview_id,
+            caller_context=caller_context,
+        )
+    )
+    return _check_run_payload(payload)
+
+
+def preview_task(task_name: str, *, inputs: dict[str, Any] | None = None) -> dict[str, Any]:
+    return _wrap(lambda: core.preview_task(task_name, inputs=inputs))
+
+
+def execute_task(
+    task_name: str,
+    *,
+    preview_id: str,
+    inputs: dict[str, Any] | None = None,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return run_task(task_name, inputs=inputs, preview_id=preview_id, context=context)
+
+
+def receipt(receipt_or_run_id: str) -> dict[str, Any]:
+    return _wrap(lambda: core.receipt_status(receipt_or_run_id))
+
+
+def verify_receipt(
+    receipt_or_run_id: str,
+    *,
+    verify_artifacts: bool = True,
+) -> dict[str, Any]:
+    payload = _wrap(
+        lambda: core.verify_receipt(receipt_or_run_id, verify_artifacts=verify_artifacts)
     )
     return _check_run_payload(payload)
 
@@ -77,8 +148,15 @@ def run_logs(run_id: str, *, tail: int | None = None) -> dict[str, Any]:
     return _wrap(lambda: core.run_logs(run_id, tail=tail))
 
 
-def run_events(run_id: str, *, limit: int = 500) -> list[dict[str, Any]]:
-    return _wrap(lambda: core.run_events(run_id, limit=limit))
+def run_events(
+    run_id: str,
+    *,
+    limit: int = 500,
+    after_cursor: int = 0,
+) -> list[dict[str, Any]]:
+    return _wrap(
+        lambda: core.run_events(run_id, limit=limit, after_cursor=after_cursor)
+    )
 
 
 def cancel_run(run_id: str) -> dict[str, Any]:

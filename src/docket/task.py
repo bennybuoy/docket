@@ -16,12 +16,22 @@ class TaskResult:
         summary: Human-readable one-line summary of what happened.
         details: Optional dict of machine-readable details for JSON output.
         dry_run: True when this result comes from a dry-run invocation.
+        wake_agent: Whether reasoning/intervention is required after completion.
+        severity: Escalation severity from debug through critical.
+        reason: Stable reason for waking an agent.
+        evidence: Structured evidence supporting escalation.
+        recommended_action: Concrete next action for the agent/operator.
     """
 
     ok: bool
     summary: str
     details: dict[str, Any] = field(default_factory=dict)
     dry_run: bool = False
+    wake_agent: bool = False
+    severity: str = "info"
+    reason: str | None = None
+    evidence: dict[str, Any] = field(default_factory=dict)
+    recommended_action: str | None = None
 
     @property
     def exit_code(self) -> int:
@@ -53,6 +63,15 @@ class BaseTask(abc.ABC):
     description: str = ""
     inputs: dict[str, str] = {}
     outputs: dict[str, str] = {}
+    contract_version: str = "docket.task/v1"
+    task_version: str = "1"
+    input_schema: dict[str, Any] = {}
+    output_schema: dict[str, Any] = {}
+    examples: list[dict[str, Any]] = []
+    defaults: dict[str, Any] = {}
+    effects: list[dict[str, Any]] = []
+    required_credentials: list[str] = []
+    preview_supported: bool = True
     schema: dict[str, Any] = {}
     required_env: list[str] = []
     destructive: bool = False

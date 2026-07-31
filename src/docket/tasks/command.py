@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from docket.events import lifecycle_event
+from docket.security import sanitize_with_config
 from docket.state import StateStore
 from docket.task import BaseTask, TaskResult
 
@@ -80,6 +82,13 @@ def make_command_task_class(task_name: str, config: dict[str, Any]) -> type[Comm
         "description": config.get("description", f"Run command task: {task_name}"),
         "inputs": config.get("inputs", CommandTask.inputs),
         "outputs": config.get("outputs", CommandTask.outputs),
+        "input_schema": config.get("input_schema", {}),
+        "output_schema": config.get("output_schema", {}),
+        "examples": config.get("examples", []),
+        "defaults": config.get("defaults", {}),
+        "effects": config.get("effects", []),
+        "required_credentials": config.get("required_credentials", []),
+        "preview_supported": config.get("preview_supported", True),
         "required_env": config.get("required_env", []),
         "destructive": bool(config.get("destructive", False)),
         "network": bool(config.get("network", False)),
@@ -197,8 +206,9 @@ def _run_jsonl_command(
             stdout_parts.append(line)
             event, error = _parse_jsonl_line(line, len(stdout_parts))
             if event is not None:
-                events.append(event)
-                _record_live_event(event)
+                safe_event = sanitize_with_config(event, config)
+                events.append(safe_event)
+                _record_live_event(safe_event)
             elif error is not None:
                 invalid.append(error)
         elif proc.poll() is not None:
@@ -312,8 +322,13 @@ def _record_live_event(event: dict[str, Any]) -> None:
     if not run_id or not state_path:
         return
     try:
+        envelope = lifecycle_event(
+            "progress",
+            message=str(event.get("message") or event.get("event") or "Task progress"),
+            data=event,
+        )
         with StateStore(state_path) as state:
-            state.add_events(run_id, [event])
+            state.add_events(run_id, [envelope])
     except Exception:
         return
 

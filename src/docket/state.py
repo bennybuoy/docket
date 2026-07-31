@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import sqlite3
 import uuid
@@ -61,6 +63,43 @@ CREATE INDEX IF NOT EXISTS idx_task_run_events_run_index
 ON task_run_events (run_id, event_index)
 """
 
+CREATE_PREVIEWS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS task_previews (
+    preview_id       TEXT PRIMARY KEY,
+    task_name        TEXT NOT NULL,
+    task_version     TEXT NOT NULL,
+    contract_version TEXT NOT NULL,
+    policy_version   TEXT NOT NULL,
+    policy_hash      TEXT NOT NULL,
+    policy_decision  TEXT NOT NULL,
+    input_hash       TEXT NOT NULL,
+    config_hash      TEXT NOT NULL,
+    inputs           TEXT NOT NULL,
+    effects          TEXT NOT NULL,
+    preview_result   TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    expires_at       TEXT NOT NULL,
+    approved_at      TEXT,
+    approved_by      TEXT,
+    used_at          TEXT,
+    run_id           TEXT
+)
+"""
+
+CREATE_RECEIPTS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS audit_receipts (
+    sequence            INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_id          TEXT NOT NULL UNIQUE,
+    run_id              TEXT NOT NULL UNIQUE,
+    previous_hash       TEXT,
+    receipt_hash        TEXT NOT NULL UNIQUE,
+    signature_algorithm TEXT,
+    signature           TEXT,
+    created_at          TEXT NOT NULL,
+    receipt             TEXT NOT NULL
+)
+"""
+
 
 class StateError(Exception):
     """Raised when the state store cannot be initialised or queried."""
@@ -86,6 +125,8 @@ class StateStore:
             self._conn.execute(CREATE_HISTORY_INDEX_SQL)
             self._conn.execute(CREATE_EVENTS_TABLE_SQL)
             self._conn.execute(CREATE_EVENTS_INDEX_SQL)
+            self._conn.execute(CREATE_PREVIEWS_TABLE_SQL)
+            self._conn.execute(CREATE_RECEIPTS_TABLE_SQL)
             self._migrate_latest_table()
             self._conn.commit()
         except sqlite3.Error as exc:
@@ -304,6 +345,55 @@ class StateStore:
         assert rec is not None
         return rec
 
+    def consume_delegation(
+        self,
+        run_id: str,
+        *,
+        task_name: str,
+        token_hash: str,
+        input_hash: str,
+        config_hash: str,
+    ) -> dict[str, Any]:
+        """Atomically consume an exact async-child execution delegation."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT task_name, status, details FROM task_run_history WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise StateError(f"Unknown delegated run_id: {run_id}")
+            details = _json_loads(row["details"])
+            delegation = details.get("delegation")
+            valid = (
+                row["task_name"] == task_name
+                and row["status"] == "running"
+                and isinstance(delegation, dict)
+                and isinstance(delegation.get("token_hash"), str)
+                and hmac.compare_digest(delegation["token_hash"], token_hash)
+                and delegation.get("input_hash") == input_hash
+                and delegation.get("config_hash") == config_hash
+                and not delegation.get("consumed_at")
+            )
+            if not valid:
+                raise StateError("Async execution delegation is invalid or already consumed")
+            delegation["token_hash"] = None
+            delegation["consumed_at"] = datetime.now(timezone.utc).isoformat()
+            details["delegation"] = delegation
+            conn.execute(
+                "UPDATE task_run_history SET details = ? WHERE run_id = ?",
+                (json.dumps(details), run_id),
+            )
+            conn.commit()
+            return delegation
+        except StateError:
+            conn.rollback()
+            raise
+        except sqlite3.Error as exc:
+            conn.rollback()
+            raise StateError(f"Cannot consume async delegation: {exc}") from exc
+
     def get(self, task_name: str) -> dict[str, Any] | None:
         """Return the latest run record for *task_name*, or ``None``."""
         conn = self._connect()
@@ -451,19 +541,25 @@ class StateStore:
         conn.commit()
         return self.list_events(run_id)
 
-    def list_events(self, run_id: str, limit: int = 500) -> list[dict[str, Any]]:
-        """Return structured events for a run, ordered by event index."""
+    def list_events(
+        self,
+        run_id: str,
+        limit: int = 500,
+        *,
+        after_cursor: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Return events after a resumable event-index cursor."""
         conn = self._connect()
         safe_limit = max(1, min(int(limit), 5000))
         rows = conn.execute(
             """
             SELECT run_id, task_name, event_index, timestamp, event_type, event
             FROM task_run_events
-            WHERE run_id = ?
+            WHERE run_id = ? AND event_index > ?
             ORDER BY event_index
             LIMIT ?
             """,
-            (run_id, safe_limit),
+            (run_id, max(0, int(after_cursor)), safe_limit),
         ).fetchall()
         return [_event_row_to_dict(row) for row in rows]
 
@@ -473,6 +569,259 @@ class StateStore:
         cursor = conn.execute("DELETE FROM task_runs WHERE task_name = ?", (task_name,))
         conn.commit()
         return cursor.rowcount > 0
+
+    def create_preview(
+        self,
+        *,
+        task_name: str,
+        task_version: str,
+        contract_version: str,
+        policy_version: str,
+        policy_hash: str,
+        policy_decision: str,
+        input_hash: str,
+        config_hash: str,
+        inputs: dict[str, Any],
+        effects: list[dict[str, Any]],
+        preview_result: dict[str, Any],
+        expires_at: datetime | str,
+    ) -> dict[str, Any]:
+        """Create and return an approval-bound preview record."""
+        conn = self._connect()
+        created = datetime.now(timezone.utc)
+        expiry = _coerce_datetime(expires_at)
+        if expiry is None or expiry <= created:
+            raise StateError("Preview expiry must be in the future")
+        preview_id = f"preview-{uuid.uuid4().hex}"
+        conn.execute(
+            """
+            INSERT INTO task_previews (
+                preview_id, task_name, task_version, contract_version,
+                policy_version, policy_hash, policy_decision, input_hash,
+                config_hash, inputs, effects, preview_result, created_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                preview_id,
+                task_name,
+                task_version,
+                contract_version,
+                policy_version,
+                policy_hash,
+                policy_decision,
+                input_hash,
+                config_hash,
+                json.dumps(inputs),
+                json.dumps(effects),
+                json.dumps(preview_result),
+                created.isoformat(),
+                expiry.isoformat(),
+            ),
+        )
+        conn.commit()
+        preview = self.get_preview(preview_id)
+        assert preview is not None
+        return preview
+
+    def get_preview(self, preview_id: str) -> dict[str, Any] | None:
+        """Return one preview and its approval/consumption state."""
+        conn = self._connect()
+        row = conn.execute(
+            "SELECT * FROM task_previews WHERE preview_id = ?",
+            (preview_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        for key in ("inputs", "effects", "preview_result"):
+            result[key] = json.loads(result[key])
+        result["expired"] = _coerce_datetime(result["expires_at"]) <= datetime.now(timezone.utc)
+        return result
+
+    def approve_preview(self, preview_id: str, *, approved_by: str) -> dict[str, Any]:
+        """Approve an unexpired, non-denied preview."""
+        preview = self.get_preview(preview_id)
+        if preview is None:
+            raise StateError(f"Unknown preview_id: {preview_id}")
+        if preview["expired"]:
+            raise StateError(f"Preview '{preview_id}' has expired")
+        if preview["policy_decision"] == "deny":
+            raise StateError(f"Preview '{preview_id}' was denied by policy")
+        if preview["used_at"]:
+            raise StateError(f"Preview '{preview_id}' has already been used")
+        if not approved_by.strip():
+            raise StateError("approved_by must be non-empty")
+        conn = self._connect()
+        conn.execute(
+            "UPDATE task_previews SET approved_at = ?, approved_by = ? WHERE preview_id = ?",
+            (datetime.now(timezone.utc).isoformat(), approved_by, preview_id),
+        )
+        conn.commit()
+        approved = self.get_preview(preview_id)
+        assert approved is not None
+        return approved
+
+    def mark_preview_used(self, preview_id: str, *, run_id: str | None = None) -> dict[str, Any]:
+        """Atomically consume a preview once execution has been accepted."""
+        conn = self._connect()
+        cursor = conn.execute(
+            """
+            UPDATE task_previews
+            SET used_at = ?, run_id = ?
+            WHERE preview_id = ? AND used_at IS NULL
+            """,
+            (datetime.now(timezone.utc).isoformat(), run_id, preview_id),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            raise StateError(f"Preview '{preview_id}' is missing or already used")
+        conn.commit()
+        used = self.get_preview(preview_id)
+        assert used is not None
+        return used
+
+    def append_receipt(
+        self,
+        *,
+        run_id: str,
+        payload: dict[str, Any],
+        signing_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Append one immutable hash-chained receipt for a completed run."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT receipt FROM audit_receipts WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if existing is not None:
+                conn.rollback()
+                loaded = json.loads(existing["receipt"])
+                return loaded
+            previous = conn.execute(
+                "SELECT sequence, receipt_hash FROM audit_receipts ORDER BY sequence DESC LIMIT 1"
+            ).fetchone()
+            sequence = int(previous["sequence"]) + 1 if previous else 1
+            previous_hash = str(previous["receipt_hash"]) if previous else None
+            receipt_id = f"receipt-{uuid.uuid4().hex}"
+            created_at = datetime.now(timezone.utc).isoformat()
+            receipt = {
+                "receipt_contract_version": "docket.receipt/v1",
+                "receipt_id": receipt_id,
+                "sequence": sequence,
+                "run_id": run_id,
+                "previous_hash": previous_hash,
+                "created_at": created_at,
+                **payload,
+            }
+            canonical = json.dumps(
+                receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            receipt_hash = hashlib.sha256(canonical).hexdigest()
+            algorithm = "hmac-sha256" if signing_key else None
+            signature = (
+                hmac.new(signing_key.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+                if signing_key
+                else None
+            )
+            stored = {
+                **receipt,
+                "receipt_hash": receipt_hash,
+                "signature_algorithm": algorithm,
+                "signature": signature,
+            }
+            conn.execute(
+                """
+                INSERT INTO audit_receipts (
+                    sequence, receipt_id, run_id, previous_hash, receipt_hash,
+                    signature_algorithm, signature, created_at, receipt
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sequence,
+                    receipt_id,
+                    run_id,
+                    previous_hash,
+                    receipt_hash,
+                    algorithm,
+                    signature,
+                    created_at,
+                    json.dumps(stored),
+                ),
+            )
+            conn.commit()
+            return stored
+        except sqlite3.Error as exc:
+            conn.rollback()
+            raise StateError(f"Cannot append receipt: {exc}") from exc
+
+    def get_receipt(self, receipt_id: str) -> dict[str, Any] | None:
+        """Return a receipt by receipt ID or run ID."""
+        conn = self._connect()
+        row = conn.execute(
+            "SELECT receipt FROM audit_receipts WHERE receipt_id = ? OR run_id = ?",
+            (receipt_id, receipt_id),
+        ).fetchone()
+        return json.loads(row["receipt"]) if row else None
+
+    def verify_receipt(
+        self,
+        receipt_id: str,
+        *,
+        signing_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Verify content hash, chain predecessor, and optional HMAC signature."""
+        conn = self._connect()
+        row = conn.execute(
+            "SELECT * FROM audit_receipts WHERE receipt_id = ? OR run_id = ?",
+            (receipt_id, receipt_id),
+        ).fetchone()
+        if row is None:
+            raise StateError(f"Unknown receipt or run ID: {receipt_id}")
+        stored = json.loads(row["receipt"])
+        unsigned = {
+            key: value
+            for key, value in stored.items()
+            if key not in {"receipt_hash", "signature_algorithm", "signature"}
+        }
+        canonical = json.dumps(
+            unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        expected_hash = hashlib.sha256(canonical).hexdigest()
+        checks: dict[str, bool] = {
+            "content_hash": hmac.compare_digest(expected_hash, str(row["receipt_hash"])),
+            "stored_hash": stored.get("receipt_hash") == row["receipt_hash"],
+        }
+        if row["previous_hash"] is None:
+            checks["chain"] = int(row["sequence"]) == 1
+        else:
+            previous = conn.execute(
+                "SELECT receipt_hash FROM audit_receipts WHERE sequence = ?",
+                (int(row["sequence"]) - 1,),
+            ).fetchone()
+            checks["chain"] = (
+                previous is not None
+                and previous["receipt_hash"] == row["previous_hash"]
+                and stored.get("previous_hash") == row["previous_hash"]
+            )
+        if row["signature_algorithm"]:
+            if signing_key:
+                expected_signature = hmac.new(
+                    signing_key.encode("utf-8"), canonical, hashlib.sha256
+                ).hexdigest()
+                checks["signature"] = hmac.compare_digest(
+                    expected_signature, str(row["signature"])
+                )
+            else:
+                checks["signature"] = False
+        return {
+            "ok": all(checks.values()),
+            "receipt_id": row["receipt_id"],
+            "run_id": row["run_id"],
+            "checks": checks,
+            "receipt_hash": row["receipt_hash"],
+            "signature_algorithm": row["signature_algorithm"],
+        }
 
 
 def _new_run_id(dt: datetime) -> str:
@@ -515,6 +864,11 @@ def _latest_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _history_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    details = _json_loads(row["details"])
+    delegation = details.get("delegation")
+    if isinstance(delegation, dict):
+        delegation = {key: value for key, value in delegation.items() if key != "token_hash"}
+        details["delegation"] = delegation
     return {
         "run_id": row["run_id"],
         "task_name": row["task_name"],
@@ -524,7 +878,7 @@ def _history_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "duration_seconds": row["duration_seconds"],
         "exit_code": row["exit_code"],
         "summary": row["summary"],
-        "details": _json_loads(row["details"]),
+        "details": details,
         "dry_run": bool(row["dry_run"]),
     }
 

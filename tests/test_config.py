@@ -90,6 +90,43 @@ class TestLoadConfig:
 
 
 class TestValidateConfig:
+    def test_accepts_structured_execution_policy(self, sample_config: dict[str, Any]) -> None:
+        sample_config["policy"] = {
+            "version": "site-v1",
+            "approval_risk": "high",
+            "deny_effect_types": ["privilege"],
+            "allowed_network_domains": ["example.test"],
+            "allowed_filesystem_roots": ["/safe"],
+            "allowed_processes": ["python"],
+            "allowed_services": ["hermes"],
+            "allowed_credentials": ["BACKUP_TOKEN"],
+            "allow_privilege": False,
+            "max_cost": 5,
+            "max_duration_seconds": 300,
+            "max_concurrency": 1,
+            "min_cooldown_seconds": 60,
+            "resource_limits": {"memory_mb": 512},
+            "approval_ttl_seconds": 900,
+            "enforce_preview": True,
+        }
+
+        validate_config(sample_config)
+
+    def test_rejects_invalid_execution_policy(self, sample_config: dict[str, Any]) -> None:
+        sample_config["policy"] = {"approval_risk": "extreme"}
+
+        with pytest.raises(ConfigError, match="approval_risk"):
+            validate_config(sample_config)
+
+    def test_accepts_hermes_wake_adapter(self, sample_config: dict[str, Any]) -> None:
+        sample_config["wake_agent"] = {
+            "adapter": "hermes",
+            "command": ["hermes-wake", "--stdin"],
+            "timeout_seconds": 5,
+        }
+
+        validate_config(sample_config)
+
     def test_allows_custom_task_keys(self, sample_config: dict[str, Any]) -> None:
         sample_config["tasks"]["custom"] = {"command": "echo hi", "unknown": {"nested": True}}
         validate_config(sample_config)
@@ -247,12 +284,32 @@ class TestValidateConfig:
             "timeout_seconds": 30,
             "inputs": {"api_url": "Endpoint"},
             "outputs": {"events": "JSONL events"},
+            "input_schema": {
+                "type": "object",
+                "properties": {"limit": {"type": "integer"}},
+            },
+            "output_schema": {"type": "object"},
+            "examples": [{"limit": 10}],
+            "defaults": {"limit": 10},
+            "effects": [{"type": "network", "domain": "example.test"}],
+            "required_credentials": ["API_TOKEN"],
+            "preview_supported": True,
             "required_env": ["API_TOKEN"],
             "depends_on": ["prepare-data"],
             "network": True,
             "destructive": False,
         }
         validate_config(sample_config)
+
+    def test_invalid_json_schema_is_rejected(self, sample_config: dict[str, Any]) -> None:
+        sample_config["tasks"]["fetch-data"] = {
+            "type": "command",
+            "command": "fetch-data",
+            "input_schema": {"type": "not-a-json-schema-type"},
+        }
+
+        with pytest.raises(ConfigError, match="invalid input schema"):
+            validate_config(sample_config)
 
     def test_agent_notes_must_be_string(self, sample_config: dict[str, Any]) -> None:
         sample_config["tasks"]["fetch-data"] = {

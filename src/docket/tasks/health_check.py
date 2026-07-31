@@ -34,6 +34,43 @@ class HealthCheckTask(BaseTask):
         "memory": "Memory usage and threshold result",
         "systemd-units": "Systemd unit states and failures",
     }
+    input_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "checks": {
+                "type": "array",
+                "items": {"enum": ["disk", "memory", "systemd-units"]},
+                "default": ["disk", "memory"],
+            },
+            "disk_threshold_pct": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100,
+                "default": 90,
+            },
+            "memory_threshold_pct": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100,
+                "default": 90,
+            },
+            "systemd_units": {
+                "type": "array",
+                "items": {"type": "string"},
+                "default": [],
+            },
+        },
+        "additionalProperties": False,
+    }
+    examples = [{"checks": ["disk", "memory"], "disk_threshold_pct": 85}]
+    defaults = {
+        "checks": ["disk", "memory"],
+        "disk_threshold_pct": 90,
+        "memory_threshold_pct": 90,
+        "systemd_units": [],
+    }
+    effects = [{"type": "observe", "resource": "system-health"}]
 
     # Map of check name → method name.
     CHECK_METHODS = {

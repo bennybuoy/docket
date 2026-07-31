@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "docket-cli"
-version = "0.2.2"
+version = "0.3.0"
 description = "Deterministic task runner for AI agents — replaces shell scripts and token-burning LLM cron jobs"
 readme = "README.md"
 license-files = []
@@ -23,6 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "click>=8.1",
+    "jsonschema>=4.20",
     "pyyaml>=6.0",
 ]
 
@@ -34,12 +35,13 @@ Issues = "https://github.com/bennybuoy/docket/issues"
 
 [project.optional-dependencies]
 dev = [
+    "build>=1.2",
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "ruff>=0.1",
 ]
 mcp = [
-    "mcp>=1.0",
+    "mcp>=2.0,<3",
 ]
 
 [project.scripts]
@@ -50,6 +52,12 @@ docket-mcp = "docket.mcp_server:main"
 backup = "docket.tasks.backup:BackupTask"
 hbackup = "docket.tasks.hbackup:HBackupTask"
 health-check = "docket.tasks.health_check:HealthCheckTask"
+hermes-backup-verify = "docket.tasks.hermes_ops:HermesBackupVerifyTask"
+hermes-restore-rehearsal = "docket.tasks.hermes_ops:HermesRestoreRehearsalTask"
+hermes-gateway-diagnostics = "docket.tasks.hermes_ops:HermesGatewayDiagnosticsTask"
+hermes-config-diff = "docket.tasks.hermes_ops:HermesConfigDiffTask"
+hermes-service-health = "docket.tasks.hermes_ops:HermesServiceHealthTask"
+hermes-bounded-restart = "docket.tasks.hermes_ops:HermesBoundedRestartTask"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/docket"]

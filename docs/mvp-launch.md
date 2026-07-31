@@ -17,17 +17,19 @@ jobs can be started, observed, and audited without reading source code.
 - First-class `hbackup` task showing how Docket complements a new Hermes/OpenClaw
   backup backend instead of replacing it.
 - Codex skill in `skills/docket-agent`.
+- Optional MCP 2.x stdio adapter with protocol-level tests and server-side
+  destructive-task policy.
 
 ## Pre-Launch Smoke Test
 
 ```bash
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev,mcp]"
 docket --json capabilities
 docket --json describe hbackup
 docket --json run hbackup --dry-run
 docket --json new-task hello-agent --description "Hello from Docket"
 docket --json run hello-agent --dry-run
-docket --json run hello-agent --async --force
+docket --json run hello-agent --async
 docket --json wait <run_id>
 docket logs <run_id>
 ```
@@ -46,16 +48,18 @@ tasks:
 ```
 
 ```bash
-docket --json run emit-events --force
+docket --json run emit-events
 docket --json events <run_id>
 ```
 
+For MCP, initialize a stdio session against `docket-mcp`, list tools, and call
+`docket_capabilities`. A successful import is not sufficient protocol proof.
+
 ## Not Required For MVP
 
-- MCP server. Useful next, but the CLI contract already gives OpenClaw, Hermes,
-  Codex, shell scripts, and future MCP adapters a stable substrate.
 - Live partial parsing for non-JSONL text logs.
-- Remote task registry/package manager.
+- Remote package registry or unattended package updates. Local packages are
+  intentionally inspect-first and operator-installed.
 
 ## Recommended Launch Positioning
 

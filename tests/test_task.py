@@ -29,6 +29,11 @@ class TestTaskResult:
     def test_details_default_empty(self) -> None:
         r = TaskResult(ok=True, summary="ok")
         assert r.details == {}
+        assert r.wake_agent is False
+        assert r.severity == "info"
+        assert r.reason is None
+        assert r.evidence == {}
+        assert r.recommended_action is None
 
     def test_details_preserved(self) -> None:
         r = TaskResult(ok=True, summary="ok", details={"files": 3})
