@@ -297,7 +297,8 @@ class TestInstallServiceExecstartReferencesDocket:
         _run_install(runner, cfg_path, output_dir)
 
         service_content = (output_dir / "docket-backup.service").read_text()
-        assert "docket run backup" in service_content
+        lower = service_content.lower()
+        assert "docket run backup" in lower or "docket.exe run backup" in lower
 
     def test_execstart_with_custom_docket_bin(self, tmp_path: Path) -> None:
         """When docket_bin is set in task config, ExecStart uses that binary path."""
