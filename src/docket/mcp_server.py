@@ -77,7 +77,7 @@ def _server(
         from mcp.server import MCPServer
         from mcp_types import ToolAnnotations
     except ImportError as exc:  # pragma: no cover - exercised without optional extra
-        raise RuntimeError("Install MCP support with: pip install docket[mcp]") from exc
+        raise RuntimeError("Install MCP support with: pip install docket-cli[mcp]") from exc
 
     active_profile = profile or os.environ.get("DOCKET_MCP_PROFILE", "observe")
     if active_profile not in {"observe", "execute", "execute-strict", "approve"}:
@@ -359,9 +359,14 @@ def _server(
     return server
 
 
-def main(profile: str | None = None) -> None:
+def main(
+    profile: str | None = None,
+    *,
+    principal: str | None = None,
+    approver_id: str | None = None,
+) -> None:
     """Run the Docket MCP server over stdio."""
-    if profile is None:
+    if profile is None and principal is None and approver_id is None:
         parser = ArgumentParser(description="Run the Docket MCP stdio server")
         parser.add_argument(
             "--profile",
@@ -374,14 +379,13 @@ def main(profile: str | None = None) -> None:
             default=os.environ.get("DOCKET_MCP_APPROVER_ID"),
         )
         args = parser.parse_args(sys.argv[1:])
-        profile = args.profile
         _server(
-            profile,
+            args.profile,
             principal=args.principal,
             approver_id=args.approver_id,
         ).run()
         return
-    _server(profile).run()
+    _server(profile, principal=principal, approver_id=approver_id).run()
 
 
 if __name__ == "__main__":

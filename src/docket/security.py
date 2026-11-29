@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import os
 import re
+import urllib.parse
 from collections.abc import Iterable, Mapping
 from typing import Any
 
 REDACTED = "<redacted>"
+DEFAULT_SECRET_ENV_VARS = (
+    "TELEGRAM_BOT_TOKEN",
+    "DISCORD_WEBHOOK_URL",
+)
 
 SECRET_KEY_SUBSTRINGS = (
     "token",
@@ -74,14 +79,24 @@ def collect_secret_values(config: Any) -> set[str]:
                 visit(child, key)
 
     visit(config)
+    for env_name in DEFAULT_SECRET_ENV_VARS:
+        env_value = os.environ.get(env_name)
+        if env_value and len(env_value) >= 4:
+            values.add(env_value)
     return values
 
 
 def _sanitize_text(text: str, secret_values: Iterable[str]) -> str:
     cleaned = text
-    for secret in sorted(set(secret_values), key=len, reverse=True):
+    expanded: set[str] = set()
+    for secret in secret_values:
         if len(secret) >= 4:
-            cleaned = cleaned.replace(secret, REDACTED)
+            expanded.add(secret)
+            quoted = urllib.parse.quote(secret)
+            if len(quoted) >= 4:
+                expanded.add(quoted)
+    for secret in sorted(expanded, key=len, reverse=True):
+        cleaned = cleaned.replace(secret, REDACTED)
     cleaned = _TEXT_PATTERNS[0].sub("Bearer <redacted>", cleaned)
     cleaned = _TEXT_PATTERNS[1].sub(REDACTED, cleaned)
     cleaned = _TEXT_PATTERNS[2].sub(

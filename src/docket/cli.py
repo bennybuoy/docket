@@ -516,6 +516,8 @@ def run(
         if not isinstance(parsed_context, dict):
             raise click.ClickException("--context must be a JSON object")
         caller_context.update(parsed_context)
+    env_delegation_token = os.environ.pop("DOCKET_DELEGATION_TOKEN", None)
+    effective_delegation_token = delegation_token or env_delegation_token
     try:
         payload = core.run_task(
             task_name,
@@ -528,7 +530,7 @@ def run(
             inputs=invocation_inputs,
             preview_id=preview_id,
             caller_context=caller_context,
-            delegation_token=delegation_token,
+            delegation_token=effective_delegation_token,
         )
     except DocketError as exc:
         if json_mode:
@@ -1063,18 +1065,31 @@ def cancel(ctx: click.Context, run_id: str) -> None:
 @cli.command("mcp")
 @click.option(
     "--profile",
-    type=click.Choice(["observe", "execute"]),
-    default="observe",
-    show_default=True,
+    type=click.Choice(["observe", "execute", "execute-strict", "approve"]),
+    default=lambda: os.environ.get("DOCKET_MCP_PROFILE", "observe"),
+    show_default="observe",
 )
-def mcp(profile: str) -> None:
+@click.option(
+    "--principal",
+    default=lambda: os.environ.get("DOCKET_MCP_PRINCIPAL"),
+    help="Server-bound caller principal (required for execute-strict).",
+)
+@click.option(
+    "--approver-id",
+    default=lambda: os.environ.get("DOCKET_MCP_APPROVER_ID"),
+    help="Configured approver ID (required for approve profile).",
+)
+def mcp(profile: str, principal: str | None, approver_id: str | None) -> None:
     """Run Docket's MCP stdio server."""
     try:
         from docket.mcp_server import main as mcp_main
     except RuntimeError as exc:
         raise click.ClickException(str(exc)) from exc
 
-    mcp_main(profile)
+    try:
+        mcp_main(profile, principal=principal, approver_id=approver_id)
+    except (RuntimeError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @cli.command()
@@ -1191,14 +1206,14 @@ def configure(ctx: click.Context) -> None:
     before opening.  After editing, the YAML is validated — if it cannot
     be parsed, you are prompted to re-edit or abort.
     """
-    config_path = DEFAULT_CONFIG_PATH
+    config_path = Path(os.environ.get("DOCKET_CONFIG") or DEFAULT_CONFIG_PATH).expanduser()
 
     if not config_path.exists():
         config_path.parent.mkdir(parents=True, exist_ok=True)
         defaults = {
-            "state_dir": str(DEFAULT_CONFIG_PATH.parent / "state.db"),
-            "tasks_dir": str(DEFAULT_CONFIG_PATH.parent / "tasks"),
-            "logs_dir": str(DEFAULT_CONFIG_PATH.parent / "logs"),
+            "state_dir": str(config_path.parent / "state.db"),
+            "tasks_dir": str(config_path.parent / "tasks"),
+            "logs_dir": str(config_path.parent / "logs"),
             "tasks": {},
         }
         config_path.write_text(yaml.dump(defaults, default_flow_style=False, sort_keys=False))

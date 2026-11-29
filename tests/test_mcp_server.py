@@ -184,3 +184,39 @@ def test_mcp_stdio_initialize_list_and_call(tmp_path: Path) -> None:
                 assert result.structured_content["tool"] == "docket"
 
     anyio.run(exercise)
+
+
+def test_cli_mcp_parity_supports_execute_strict_and_approve(monkeypatch) -> None:
+    from click.testing import CliRunner
+
+    from docket.cli import cli
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_main(
+        profile: str | None = None,
+        *,
+        principal: str | None = None,
+        approver_id: str | None = None,
+    ) -> None:
+        calls.append({"profile": profile, "principal": principal, "approver_id": approver_id})
+
+    monkeypatch.setattr(mcp_server, "main", fake_main)
+    runner = CliRunner()
+
+    res_strict = runner.invoke(
+        cli,
+        ["mcp", "--profile", "execute-strict", "--principal", "agent:worker"],
+    )
+    assert res_strict.exit_code == 0, res_strict.output
+
+    res_approve = runner.invoke(
+        cli,
+        ["mcp", "--profile", "approve", "--approver-id", "agent:approver"],
+    )
+    assert res_approve.exit_code == 0, res_approve.output
+
+    assert calls == [
+        {"profile": "execute-strict", "principal": "agent:worker", "approver_id": None},
+        {"profile": "approve", "principal": None, "approver_id": "agent:approver"},
+    ]

@@ -366,7 +366,6 @@ def spawn_async_run(
         import json
 
         cmd.extend(["--inputs", json.dumps(inputs, separators=(",", ":"))])
-    cmd.extend(["--delegation-token", delegation_token])
     if caller_context:
         import json
 
@@ -375,6 +374,7 @@ def spawn_async_run(
 
     env = os.environ.copy()
     env["DOCKET_CONFIG"] = _config_path_for_child()
+    env["DOCKET_DELEGATION_TOKEN"] = delegation_token
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_file = open(log_path, "ab")
     try:
@@ -1059,8 +1059,11 @@ def doctor(*, agent: bool = False) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     all_ok = True
 
-    config_dir = os.path.expanduser("~/.docket")
-    config_file = os.path.join(config_dir, "config.yaml")
+    import docket.config as cfg_mod
+
+    config_file = str(
+        Path(os.environ.get("DOCKET_CONFIG") or cfg_mod.DEFAULT_CONFIG_PATH).expanduser()
+    )
     if os.path.isfile(config_file):
         checks.append({"check": "config_file", "status": "ok", "path": config_file})
     else:
@@ -1631,7 +1634,6 @@ def _authorize_execution(
                 code="requester_mismatch",
                 message="Delegated approval may only be executed by its bound requester",
             )
-    state.mark_preview_used(preview_id)
     return {
         "preview_id": preview_id,
         "effects": sanitize_with_config(effects, effective_config),
@@ -1639,6 +1641,27 @@ def _authorize_execution(
         "approval_kind": preview.get("approval_kind") or "operator",
         "approved_by": preview.get("approved_by"),
     }
+
+
+def _consume_preview(
+    state: StateStore,
+    preview_id: str | None,
+    *,
+    task_name: str,
+    contract_fields: dict[str, str],
+) -> None:
+    if not preview_id:
+        return
+    try:
+        state.mark_preview_used(preview_id)
+    except StateError as exc:
+        raise _policy_failure(
+            task_name,
+            contract_fields,
+            code="preview_mismatch",
+            message=f"Preview '{preview_id}' is no longer valid",
+            details={"changed": ["already_used"]},
+        ) from exc
 
 
 def run_task(
@@ -1677,8 +1700,10 @@ def run_task(
     contract_version = contract_fields["contract_version"]
     signing_key = _receipt_signing_key(config)
     authorization: dict[str, Any] | None = None
+    env_delegation_token = os.environ.pop("DOCKET_DELEGATION_TOKEN", None)
+    effective_delegation_token = delegation_token or env_delegation_token
     if existing_run_id:
-        if not delegation_token:
+        if not effective_delegation_token:
             raise _policy_failure(
                 task_name,
                 contract_fields,
@@ -1690,7 +1715,7 @@ def run_task(
                 delegation = delegation_state.consume_delegation(
                     existing_run_id,
                     task_name=task_name,
-                    token_hash=canonical_hash(delegation_token),
+                    token_hash=canonical_hash(effective_delegation_token),
                     input_hash=canonical_hash(invocation_inputs),
                     config_hash=canonical_hash(
                         sanitize_with_config(task_config, task_config)
@@ -1767,7 +1792,19 @@ def run_task(
                         "exit_code": 0,
                     }
 
+        preview_to_consume = (
+            str(authorization["preview_id"])
+            if authorization and authorization.get("preview_id") and not existing_run_id
+            else None
+        )
+
         if async_mode:
+            _consume_preview(
+                state,
+                preview_to_consume,
+                task_name=task_name,
+                contract_fields=contract_fields,
+            )
             recommendation = _poll_recommendation(duration_stats)
             child_token = secrets.token_urlsafe(32)
             safe_context = sanitize_with_config(
@@ -1909,6 +1946,12 @@ def run_task(
                     }
 
         try:
+            _consume_preview(
+                state,
+                preview_to_consume,
+                task_name=task_name,
+                contract_fields=contract_fields,
+            )
             started_at = datetime.now(timezone.utc)
             max_retries = int(effective_config.get("retry", 0))
             backoff_base = float(effective_config.get("backoff_base", 2.0))
@@ -1977,14 +2020,25 @@ def run_task(
             result = _sanitize_task_result(result, effective_config)
 
             if existing_run_id:
-                run_record = state.complete_run(
-                    existing_run_id,
-                    exit_code=result.exit_code,
-                    summary=result.summary,
-                    details=result.details,
-                    dry_run=result.dry_run,
-                )
+                existing_rec = state.get_run(existing_run_id)
+                if existing_rec is None:
+                    raise StateError(f"Unknown run_id: {existing_run_id}")
+                finished_at = datetime.now(timezone.utc)
+                existing_started = datetime.fromisoformat(existing_rec["started_at"])
+                if existing_started.tzinfo is None:
+                    existing_started = existing_started.replace(tzinfo=timezone.utc)
+                run_record = {
+                    **existing_rec,
+                    "status": "succeeded" if result.exit_code in (0, 2) else "failed",
+                    "finished_at": finished_at.isoformat(),
+                    "duration_seconds": max((finished_at - existing_started).total_seconds(), 0.0),
+                    "exit_code": result.exit_code,
+                    "summary": result.summary,
+                    "details": {**existing_rec["details"], **(result.details or {})},
+                    "dry_run": result.dry_run,
+                }
             else:
+                finished_at = None
                 run_record = state.record(
                     task_name=task_name,
                     exit_code=result.exit_code,
@@ -2030,10 +2084,13 @@ def run_task(
             if duration_stats.get("sample_size", 0) > 0:
                 payload["typical_duration"] = duration_stats
             if hook_results:
-                payload["hooks"] = [
-                    {"command": cmd, "exit_code": ec, "stdout": out, "stderr": err}
-                    for cmd, ec, out, err in hook_results
-                ]
+                payload["hooks"] = sanitize_with_config(
+                    [
+                        {"command": cmd, "exit_code": ec, "stdout": out, "stderr": err}
+                        for cmd, ec, out, err in hook_results
+                    ],
+                    {"config": config, "task": effective_config},
+                )
             approval = None
             if authorization and authorization.get("preview_id"):
                 preview = state.get_preview(str(authorization["preview_id"]))
@@ -2103,6 +2160,15 @@ def run_task(
                 include_task_events=existing_run_id is None,
                 include_start=existing_run_id is None,
             )
+            if existing_run_id:
+                state.complete_run(
+                    existing_run_id,
+                    exit_code=result.exit_code,
+                    summary=result.summary,
+                    details=result.details,
+                    dry_run=result.dry_run,
+                    finished_at=finished_at,
+                )
             return payload
         finally:
             if lock is not None:

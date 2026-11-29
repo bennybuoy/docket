@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -10,11 +11,11 @@ def cron_to_systemd(cron_expr: str) -> str:
     """Convert a 5-field cron expression to a systemd OnCalendar expression.
 
     Handles common patterns:
-        */5 * * * *   → *:0/5          (every 5 minutes)
-        0 */6 * * *   → *:0/6          (every 6 hours)
-        0 2 * * *     → *-*-* 02:00:00 (daily at 2am)
+        */5 * * * *   → *:0/5            (every 5 minutes)
+        0 */6 * * *   → *-*-* 00/6:00:00 (every 6 hours)
+        0 2 * * *     → *-*-* 02:00:00   (daily at 2am)
         0 0 * * 1     → Mon *-*-* 00:00:00 (weekly Monday)
-        0 0 1 * *    → *-*-01 00:00:00    (monthly)
+        0 0 1 * *     → *-*-01 00:00:00    (monthly)
 
     Falls back to passing the expression through unchanged if it cannot be parsed.
     """
@@ -42,7 +43,7 @@ def cron_to_systemd(cron_expr: str) -> str:
             return "*:*"
         return f"*:0/{n}"
 
-    # Every N hours on the hour: 0 */N * * * → *:*:0/N
+    # Every N hours on the hour: 0 */N * * * → *-*-* 00/N:00:00
     if (
         minute == "0"
         and hour.startswith("*/")
@@ -51,7 +52,7 @@ def cron_to_systemd(cron_expr: str) -> str:
         and day_of_week == "*"
     ):
         n = hour[2:]
-        return f"*:*:0/{n}"
+        return f"*-*-* 00/{n}:00:00"
 
     # Every hour on the hour: 0 * * * * → *-*-* *:00:00
     if (
@@ -123,8 +124,9 @@ def generate_service_unit(task_name: str, task_config: dict[str, Any]) -> str:
     The service runs ``docket run <task>`` as a oneshot unit.
     """
     description = task_config.get("description", f"Docket task: {task_name}")
-    # Determine the docket executable path.
-    docket_bin = task_config.get("docket_bin", "docket")
+    # Determine the absolute docket executable path required by systemd ExecStart=.
+    default_bin = shutil.which("docket") or "/usr/local/bin/docket"
+    docket_bin = task_config.get("docket_bin") or default_bin
 
     lines = [
         "[Unit]",
@@ -135,7 +137,7 @@ def generate_service_unit(task_name: str, task_config: dict[str, Any]) -> str:
         f"ExecStart={docket_bin} run {task_name}",
         "",
         "[Install]",
-        "WantedBy=multi-user.target",
+        "WantedBy=default.target",
     ]
     return "\n".join(lines) + "\n"
 

@@ -150,3 +150,35 @@ class BackupOverride(BaseTask):
         registry = Registry(tasks_dir=tasks_dir)
         with pytest.raises(RegistryError, match="Failed to load drop-in"):
             registry.discover()
+
+    def test_group_or_world_writable_drop_in_logs_warning(
+        self, tasks_dir: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import logging
+        import os
+
+        if os.name != "posix":
+            pytest.skip("POSIX permission check only")
+        code = """
+from docket.task import BaseTask, TaskResult
+
+class WritableTask(BaseTask):
+    name = "writable-demo"
+    description = "Writable drop-in"
+
+    def run(self, config):
+        return TaskResult(ok=True, summary="ok")
+
+    def dry_run(self, config):
+        return TaskResult(ok=True, summary="dry", dry_run=True)
+"""
+        path = tasks_dir / "writable.py"
+        path.write_text(code)
+        path.chmod(0o664)
+        registry = Registry(tasks_dir=tasks_dir)
+        with caplog.at_level(logging.WARNING, logger="docket.registry"):
+            registry.discover()
+        assert any(
+            record.levelno == logging.WARNING and "group/other-writable" in record.getMessage()
+            for record in caplog.records
+        )

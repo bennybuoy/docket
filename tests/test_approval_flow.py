@@ -264,3 +264,93 @@ def test_mcp_exact_flow_uses_operator_approval_and_verifiable_receipt(
     assert events[-1]["event_type"] == "verification.completed"
     assert verification["ok"] is True
     assert result["wakeAgent"] is False
+
+
+def test_async_delegation_token_passed_via_env_not_argv(monkeypatch, tmp_path: Path) -> None:
+    captured: dict[str, object] = {}
+
+    class DummyProc:
+        pid = 4242
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs["env"]
+        return DummyProc()
+
+    monkeypatch.setattr(core.subprocess, "Popen", fake_popen)
+    core.spawn_async_run(
+        "approved-echo",
+        run_id="run-env-token",
+        dry_run=False,
+        force=False,
+        inputs={"args": ["-c", "print('ok')"]},
+        delegation_token="super-secret-delegation-token",
+        caller_context={"caller_id": "agent:worker"},
+        log_path=tmp_path / "run.log",
+    )
+
+    cmd = captured["cmd"]
+    env = captured["env"]
+    assert isinstance(cmd, list)
+    assert "--delegation-token" not in cmd
+    assert "super-secret-delegation-token" not in " ".join(cmd)
+    assert isinstance(env, dict)
+    assert env["DOCKET_DELEGATION_TOKEN"] == "super-secret-delegation-token"
+
+
+def test_preview_not_consumed_when_blocked_by_lock_daily_guard_or_dependency(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from docket.lockfile import LockFile
+    from docket.state import StateStore
+
+    config_path = _config(tmp_path)
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    raw["tasks"]["failing-dep"] = {
+        "type": "command",
+        "command": sys.executable,
+        "args": ["-c", "import sys; sys.exit(1)"],
+    }
+    raw["tasks"]["approved-echo"]["depends_on"] = ["failing-dep"]
+    config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    monkeypatch.setenv("DOCKET_CONFIG", str(config_path))
+
+    inputs = _inputs("still-valid")
+    preview = core.preview_task("approved-echo", inputs=inputs)
+    core.approve_task_preview(preview["preview_id"], approved_by="operator:alice")
+
+    # 1. Dependency failure must NOT consume the preview.
+    skipped_dep = core.run_task("approved-echo", inputs=inputs, preview_id=preview["preview_id"])
+    assert skipped_dep["status"] == "skipped"
+    assert core.preview_status(preview["preview_id"])["used_at"] is None
+
+    # Clear latest state and remove dependency so lock check is reached next.
+    with StateStore(raw["state_dir"]) as state:
+        state.delete("approved-echo")
+    raw["tasks"]["approved-echo"].pop("depends_on")
+    config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    preview2 = core.preview_task("approved-echo", inputs=inputs)
+    core.approve_task_preview(preview2["preview_id"], approved_by="operator:alice")
+
+    # 2. Lock contention must NOT consume the preview.
+    lock = LockFile(task_name="approved-echo", locks_dir=raw["locks_dir"])
+    assert lock.acquire()
+    try:
+        locked = core.run_task("approved-echo", inputs=inputs, preview_id=preview2["preview_id"])
+        assert locked["status"] == "locked"
+        assert core.preview_status(preview2["preview_id"])["used_at"] is None
+    finally:
+        lock.release()
+
+    # 3. Execute once successfully (consumes preview2).
+    ran = core.run_task("approved-echo", inputs=inputs, preview_id=preview2["preview_id"])
+    assert ran["ok"] is True
+    assert core.preview_status(preview2["preview_id"])["used_at"] is not None
+
+    # 4. Daily guard (already_ran_today) must NOT consume preview3.
+    preview3 = core.preview_task("approved-echo", inputs=inputs)
+    core.approve_task_preview(preview3["preview_id"], approved_by="operator:alice")
+    already = core.run_task("approved-echo", inputs=inputs, preview_id=preview3["preview_id"])
+    assert already.get("skipped") is True
+    assert already.get("reason") == "already_ran_today"
+    assert core.preview_status(preview3["preview_id"])["used_at"] is None

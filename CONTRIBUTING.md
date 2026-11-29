@@ -22,7 +22,7 @@ pytest
 ### Adding a plugin task (separate package)
 
 1. Create a new Python package
-2. Depend on `docket` for the `BaseTask` import
+2. Depend on `docket-cli` for the `BaseTask` import
 3. Register your task class via the `docket.tasks` entry point group
 
 ### Code style

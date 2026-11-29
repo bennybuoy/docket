@@ -427,14 +427,14 @@ def _validate_task_config(task_name: str, config: dict[str, Any]) -> None:
         if key in config:
             _require_bool(config, key, context=context)
 
-    if task_name == "backup":
+    if config.get("type") == "command":
+        _validate_command_task_config(task_name, config)
+    elif task_name == "backup":
         _validate_backup_config(config)
     elif task_name == "hbackup":
         _validate_hbackup_config(config)
     elif task_name == "health-check":
         _validate_health_check_config(config)
-    elif config.get("type") == "command":
-        _validate_command_task_config(task_name, config)
 
 
 def _validate_backup_config(config: dict[str, Any]) -> None:
@@ -464,6 +464,20 @@ def _validate_backup_config(config: dict[str, Any]) -> None:
     for key in ("gog_bin", "account", "parent", "archive_name", "mime_type"):
         if key in config:
             _require_str(config, key, context=context, allow_empty=False)
+    if "archive_name" in config:
+        archive_name = config["archive_name"]
+        if (
+            "/" in archive_name
+            or "\\" in archive_name
+            or ".." in archive_name
+            or "\x00" in archive_name
+            or archive_name in {".", ".."}
+            or Path(archive_name).name != archive_name
+        ):
+            raise ConfigError(
+                "task 'backup' key 'archive_name' must be a filename "
+                "without path separators or '..'"
+            )
 
 
 def _validate_hbackup_config(config: dict[str, Any]) -> None:

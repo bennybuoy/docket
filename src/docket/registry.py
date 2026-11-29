@@ -169,7 +169,7 @@ class Registry:
         except OSError:
             return
         if mode & (stat.S_IWGRP | stat.S_IWOTH):
-            logger.debug(
+            logger.warning(
                 "Task file %s is group/other-writable (mode %s). "
                 "Run `chmod go-w %s` to prevent untrusted users from "
                 "modifying code that Docket will execute.",

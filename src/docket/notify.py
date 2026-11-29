@@ -8,8 +8,10 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterable
 from typing import Any
 
+from docket.security import sanitize
 from docket.utils import safe_format
 
 logger = logging.getLogger("docket.notify")
@@ -131,7 +133,7 @@ def _send_discord(config: dict[str, Any], message: str) -> NotificationResult:
     if config.get("username"):
         payload["username"] = str(config["username"])
 
-    return _post_json(provider, url, payload)
+    return _post_json(provider, url, payload, secret_values=(url,))
 
 
 def _send_telegram(config: dict[str, Any], message: str) -> NotificationResult:
@@ -143,15 +145,28 @@ def _send_telegram(config: dict[str, Any], message: str) -> NotificationResult:
     if chat_id is None or str(chat_id).strip() == "":
         return (provider, -2, "", "Missing Telegram chat_id")
 
-    url = f"https://api.telegram.org/bot{urllib.parse.quote(str(token))}/sendMessage"
+    quoted_token = urllib.parse.quote(str(token))
+    url = f"https://api.telegram.org/bot{quoted_token}/sendMessage"
     payload = {"chat_id": str(chat_id), "text": message}
     if config.get("parse_mode"):
         payload["parse_mode"] = str(config["parse_mode"])
 
-    return _post_json(provider, url, payload)
+    return _post_json(
+        provider,
+        url,
+        payload,
+        secret_values=(str(token), quoted_token, url),
+    )
 
 
-def _post_json(provider: str, url: str, payload: dict[str, Any]) -> NotificationResult:
+def _post_json(
+    provider: str,
+    url: str,
+    payload: dict[str, Any],
+    *,
+    secret_values: Iterable[str] = (),
+) -> NotificationResult:
+    secrets = tuple(s for s in secret_values if s)
     data = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         url,
@@ -162,14 +177,19 @@ def _post_json(provider: str, url: str, payload: dict[str, Any]) -> Notification
     try:
         with urllib.request.urlopen(request, timeout=Notifier.TIMEOUT) as response:
             body = response.read().decode("utf-8", errors="replace").strip()
-            return (provider, int(response.status), body, "")
+            return (provider, int(response.status), sanitize(body, secret_values=secrets), "")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace").strip()
-        return (provider, exc.code, body, str(exc))
+        return (
+            provider,
+            exc.code,
+            sanitize(body, secret_values=secrets),
+            sanitize(str(exc), secret_values=secrets),
+        )
     except urllib.error.URLError as exc:
-        return (provider, -1, "", str(exc.reason))
+        return (provider, -1, "", sanitize(str(exc.reason), secret_values=secrets))
     except Exception as exc:  # noqa: BLE001 - delivery is best-effort.
-        return (provider, -2, "", str(exc))
+        return (provider, -2, "", sanitize(str(exc), secret_values=secrets))
 
 
 def _secret_value(

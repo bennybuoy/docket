@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
+import sys
+import urllib.error
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -119,7 +123,8 @@ class TestVariableExpansion:
 
     def test_env_var_expansion(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("DOCKET_TEST_VAR", "expanded_value")
-        cfg: dict[str, Any] = {"on_success": "echo $DOCKET_TEST_VAR"}
+        cmd = "echo $env:DOCKET_TEST_VAR" if sys.platform == "win32" else "echo $DOCKET_TEST_VAR"
+        cfg: dict[str, Any] = {"on_success": cmd}
         hooks = Hooks(cfg)
         results = hooks.run_hooks("on_success")
         assert len(results) == 1
@@ -128,7 +133,12 @@ class TestVariableExpansion:
         assert "expanded_value" in stdout
 
     def test_structured_run_env(self) -> None:
-        cfg: dict[str, Any] = {"on_complete": "echo $DOCKET_RUN_ID $DOCKET_STATUS"}
+        cmd = (
+            "echo $env:DOCKET_RUN_ID $env:DOCKET_STATUS"
+            if sys.platform == "win32"
+            else "echo $DOCKET_RUN_ID $DOCKET_STATUS"
+        )
+        cfg: dict[str, Any] = {"on_complete": cmd}
         hooks = Hooks(cfg)
         results = hooks.run_hooks(
             "on_complete",
@@ -148,6 +158,31 @@ class TestVariableExpansion:
         assert len(results) == 1
         assert "run-123" in results[0][2]
         assert "succeeded" in results[0][2]
+
+    def test_untrusted_summary_is_not_shell_injected(self, tmp_path: Path) -> None:
+        marker = tmp_path / "pwned"
+        evil_summary = f'$(touch "{marker}")"; echo pwned'
+        cmd = (
+            'Write-Output "$env:DOCKET_SUMMARY"'
+            if sys.platform == "win32"
+            else 'printf "%s" "$DOCKET_SUMMARY"'
+        )
+        hooks = Hooks({"on_complete": cmd})
+        results = hooks.run_hooks(
+            "on_complete",
+            TaskResult(ok=True, summary=evil_summary),
+            {
+                "run_id": "run-inject",
+                "task_name": "backup",
+                "status": "succeeded",
+                "summary": evil_summary,
+                "details": {},
+            },
+        )
+        assert len(results) == 1
+        assert results[0][1] == 0
+        assert results[0][2] == evil_summary
+        assert not marker.exists()
 
 
 class TestNativeNotifications:
@@ -247,6 +282,42 @@ class TestNativeNotifications:
         assert results[0][1] == 200
         assert "/botbot-token/sendMessage" in calls[0]["url"]
         assert calls[0]["payload"]["chat_id"] == "123456789"
+
+    def test_notifications_redact_secrets_on_http_and_url_errors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        token = "999999:SUPER_SECRET_BOT_TOKEN"
+        webhook = "https://discord.test/api/webhooks/12345/SUPER_SECRET_WEBHOOK"
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", token)
+        monkeypatch.setenv("DISCORD_WEBHOOK_URL", webhook)
+
+        def fail_http(request: Any, timeout: float) -> Any:
+            raise urllib.error.HTTPError(
+                request.full_url,
+                401,
+                f"Unauthorized for {request.full_url}",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(f"bad token {token} {request.full_url}".encode("utf-8")),
+            )
+
+        monkeypatch.setattr(docket.notify.urllib.request, "urlopen", fail_http)
+        tg_hooks = Hooks({"notify": {"on": "failure", "telegram": {"chat": "123456789"}}})
+        tg_results = tg_hooks.run_notifications("failure", TaskResult(ok=False, summary="fail"))
+        assert len(tg_results) == 1
+        assert token not in tg_results[0][2]
+        assert token not in tg_results[0][3]
+        assert "SUPER_SECRET_BOT_TOKEN" not in tg_results[0][2]
+        assert "SUPER_SECRET_BOT_TOKEN" not in tg_results[0][3]
+
+        def fail_url(request: Any, timeout: float) -> Any:
+            raise urllib.error.URLError(f"cannot reach {request.full_url}")
+
+        monkeypatch.setattr(docket.notify.urllib.request, "urlopen", fail_url)
+        dc_hooks = Hooks({"notify": {"on": "failure", "discord": {}}})
+        dc_results = dc_hooks.run_notifications("failure", TaskResult(ok=False, summary="fail"))
+        assert len(dc_results) == 1
+        assert webhook not in dc_results[0][3]
+        assert "SUPER_SECRET_WEBHOOK" not in dc_results[0][3]
 
     def test_notifications_default_to_failure_only(self) -> None:
         hooks = Hooks({"notify": {"discord": {"webhook_url": "https://example.test"}}})

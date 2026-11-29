@@ -101,3 +101,17 @@ class TestConfigureCommand:
         result = runner.invoke(cli, ["configure"])
         assert result.exit_code == 0
         assert "validated" in result.output.lower()
+
+    def test_configure_honors_docket_config_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        custom_config = tmp_path / "custom-profile" / "config.yaml"
+        monkeypatch.setenv("DOCKET_CONFIG", str(custom_config))
+        monkeypatch.setenv("EDITOR", "true")
+
+        runner = CliRunner()
+        result = runner.invoke(cli, ["configure"])
+        assert result.exit_code == 0, result.output
+        assert custom_config.exists()
+        data = yaml.safe_load(custom_config.read_text())
+        assert str(custom_config.parent) in data["state_dir"]

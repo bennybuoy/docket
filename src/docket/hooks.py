@@ -3,7 +3,6 @@
 import json
 import logging
 import os
-import re
 import subprocess
 import sys
 import urllib.error
@@ -14,7 +13,6 @@ from docket.notify import Notifier
 from docket.utils import safe_format
 
 logger = logging.getLogger("docket.hooks")
-ENV_VAR_RE = re.compile(r"\$(?P<unix>[A-Za-z_][A-Za-z0-9_]*)|%(?P<windows>[A-Za-z_][A-Za-z0-9_]*)%")
 
 
 class Hooks:
@@ -135,18 +133,17 @@ class Hooks:
         error number or ``-2``.
         """
         # Security note: we use shell=True to allow pipes/redirects in hook
-        # commands. Environment variable expansion is intentional (e.g. $TASK_NAME)
-        # but means that commands sourcing from untrusted YAML are effectively
-        # arbitrary shell execution. Hook commands should only come from config
-        # files the operator controls.
+        # commands. Untrusted DOCKET_* values are passed strictly via
+        # subprocess_env (never pre-interpolated into the command string) so
+        # shell metacharacters in task output cannot trigger command injection.
+        # Hook commands themselves should only come from operator-controlled config.
         subprocess_env = os.environ.copy()
         if env:
             subprocess_env.update(env)
-        expanded = _expand_command(command, subprocess_env)
         try:
             if sys.platform == "win32":
                 proc = subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", expanded],
+                    ["powershell", "-NoProfile", "-Command", command],
                     capture_output=True,
                     text=True,
                     timeout=Hooks.TIMEOUT,
@@ -154,7 +151,7 @@ class Hooks:
                 )
             else:
                 proc = subprocess.run(
-                    expanded,
+                    command,
                     shell=True,
                     capture_output=True,
                     text=True,
@@ -299,11 +296,3 @@ def _agent_payload(
         "details_json": details_json,
         "message": message,
     }
-
-
-def _expand_command(command: str, env: dict[str, str]) -> str:
-    def replace(match: re.Match[str]) -> str:
-        key = match.group("unix") or match.group("windows")
-        return env.get(key, match.group(0))
-
-    return ENV_VAR_RE.sub(replace, command)

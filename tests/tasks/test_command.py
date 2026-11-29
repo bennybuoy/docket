@@ -110,3 +110,55 @@ class TestCommandTask:
             event["event"]["event_contract_version"] == "docket.event/v1"
             for event in events
         )
+
+    def test_auto_output_format_detects_multiline_jsonl_before_json(self) -> None:
+        task = CommandTask()
+        jsonl_result = task.run(
+            {
+                "command": sys.executable,
+                "args": [
+                    "-c",
+                    "print('{\"event\":\"start\"}'); print('{\"event\":\"done\",\"count\":2}')",
+                ],
+                "output_format": "auto",
+            }
+        )
+        assert jsonl_result.ok
+        assert jsonl_result.details["event_count"] == 2
+        assert jsonl_result.details["last_event"] == {"event": "done", "count": 2}
+        assert "parse_error" not in jsonl_result.details
+
+        pretty_json_result = task.run(
+            {
+                "command": sys.executable,
+                "args": [
+                    "-c",
+                    "import json; print(json.dumps({'ok': True, 'count': 3}, indent=2))",
+                ],
+                "output_format": "auto",
+            }
+        )
+        assert pretty_json_result.ok
+        assert pretty_json_result.details["json"] == {"ok": True, "count": 3}
+
+    def test_jsonl_timeout_enforced_when_subprocess_hangs_without_newline(self) -> None:
+        task = CommandTask()
+        result = task.run(
+            {
+                "command": sys.executable,
+                "args": [
+                    "-c",
+                    (
+                        "import sys, time; "
+                        "sys.stdout.write('{\"partial\":'); "
+                        "sys.stdout.flush(); time.sleep(10)"
+                    ),
+                ],
+                "output_format": "jsonl",
+                "timeout_seconds": 0.3,
+            }
+        )
+        assert not result.ok
+        assert result.details["timed_out"] is True
+        assert result.details["timeout_seconds"] == 0.3
+        assert "timed out" in result.summary.lower()

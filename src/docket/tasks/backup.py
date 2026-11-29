@@ -247,6 +247,16 @@ class BackupTask(BaseTask):
 
         source_path = Path(source).expanduser()
         archive_name = str(config.get("archive_name") or f"{source_path.name}.tar.zst")
+        if not _is_safe_archive_name(archive_name):
+            return TaskResult(
+                ok=False,
+                summary=(
+                    f"Invalid archive_name {archive_name!r}: "
+                    "must be a filename without path separators or '..'"
+                ),
+                details={"archive_name": archive_name},
+                dry_run=dry,
+            )
         parent = config.get("parent") or config.get("remote")
         account = config.get("account")
         mime_type = str(config.get("mime_type") or "application/zstd")
@@ -287,6 +297,15 @@ class BackupTask(BaseTask):
             )
 
         with tempfile.TemporaryDirectory(prefix="docket-backup-") as tmp:
+            tmp_root = Path(tmp).resolve()
+            archive_file = (tmp_root / archive_name).resolve()
+            if archive_file.parent != tmp_root:
+                return TaskResult(
+                    ok=False,
+                    summary=f"Invalid archive_name {archive_name!r}: resolves outside temp dir",
+                    details={"archive_name": archive_name},
+                    dry_run=dry,
+                )
             archive_path = str(Path(tmp) / archive_name)
             tar_cmd = [
                 "tar",
@@ -397,6 +416,16 @@ class BackupTask(BaseTask):
             details={"stdout": result.stdout},
             dry_run=dry,
         )
+
+
+def _is_safe_archive_name(name: str) -> bool:
+    if not name or not name.strip():
+        return False
+    if "/" in name or "\\" in name or ".." in name or "\x00" in name:
+        return False
+    if name in {".", ".."}:
+        return False
+    return Path(name).name == name
 
 
 def _idle_timeout(config: dict[str, Any]) -> float | None:

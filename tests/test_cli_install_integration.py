@@ -314,8 +314,9 @@ class TestInstallServiceExecstartReferencesDocket:
         service_content = (output_dir / "docket-backup.service").read_text()
         assert "ExecStart=/usr/local/bin/docket run backup" in service_content
 
-    def test_execstart_default_docket_bin(self, tmp_path: Path) -> None:
-        """Without docket_bin, ExecStart should just use 'docket'."""
+    def test_execstart_default_docket_bin(self, tmp_path: Path, monkeypatch) -> None:
+        """Without docket_bin, ExecStart should resolve an absolute docket path."""
+        monkeypatch.setattr("docket.systemd.shutil.which", lambda _: "/usr/bin/docket")
         cfg_path = _make_config(
             tmp_path,
             {
@@ -327,7 +328,7 @@ class TestInstallServiceExecstartReferencesDocket:
         _run_install(runner, cfg_path, output_dir)
 
         service_content = (output_dir / "docket-sync.service").read_text()
-        assert "ExecStart=docket run sync" in service_content
+        assert "ExecStart=/usr/bin/docket run sync" in service_content
 
 
 # ---------------------------------------------------------------------------

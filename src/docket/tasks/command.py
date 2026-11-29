@@ -162,6 +162,7 @@ def _run_jsonl_command(
     stderr_parts: list[str] = []
     events: list[dict[str, Any]] = []
     invalid: list[dict[str, Any]] = []
+    stdout_queue: queue.Queue[str | None] = queue.Queue()
     stderr_queue: queue.Queue[str] = queue.Queue()
 
     try:
@@ -182,6 +183,15 @@ def _run_jsonl_command(
             dry_run=dry,
         )
 
+    def _pump_stdout() -> None:
+        assert proc.stdout is not None
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                stdout_queue.put(line)
+        finally:
+            stdout_queue.put(None)
+            proc.stdout.close()
+
     def _pump_stderr() -> None:
         assert proc.stderr is not None
         try:
@@ -190,38 +200,58 @@ def _run_jsonl_command(
         finally:
             proc.stderr.close()
 
+    stdout_thread = threading.Thread(target=_pump_stdout, daemon=True)
     stderr_thread = threading.Thread(target=_pump_stderr, daemon=True)
+    stdout_thread.start()
     stderr_thread.start()
 
     deadline = None if timeout is None else time.monotonic() + float(timeout)
     timed_out = False
-    assert proc.stdout is not None
     while True:
-        if deadline is not None and time.monotonic() >= deadline:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                proc.kill()
+                break
+            wait_time = min(0.05, remaining)
+        else:
+            wait_time = 0.05
+
+        try:
+            item = stdout_queue.get(timeout=wait_time)
+        except queue.Empty:
+            if proc.poll() is not None and not stdout_thread.is_alive():
+                break
+            continue
+
+        if item is None:
+            break
+
+        stdout_parts.append(item)
+        event, error = _parse_jsonl_line(item, len(stdout_parts))
+        if event is not None:
+            safe_event = sanitize_with_config(event, config)
+            events.append(safe_event)
+            _record_live_event(safe_event)
+        elif error is not None:
+            invalid.append(error)
+
+    if not timed_out and deadline is not None:
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            returncode = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
             timed_out = True
             proc.kill()
-            break
-        line = proc.stdout.readline()
-        if line:
-            stdout_parts.append(line)
-            event, error = _parse_jsonl_line(line, len(stdout_parts))
-            if event is not None:
-                safe_event = sanitize_with_config(event, config)
-                events.append(safe_event)
-                _record_live_event(safe_event)
-            elif error is not None:
-                invalid.append(error)
-        elif proc.poll() is not None:
-            break
-        else:
-            time.sleep(0.05)
+            returncode = proc.wait()
+    else:
+        returncode = proc.wait()
 
-    proc.stdout.close()
+    stdout_thread.join(timeout=1)
     stderr_thread.join(timeout=1)
     while not stderr_queue.empty():
         stderr_parts.append(stderr_queue.get())
-
-    returncode = proc.wait()
     stdout = "".join(stdout_parts)
     stderr = "".join(stderr_parts)
     details: dict[str, Any] = {
@@ -337,11 +367,11 @@ def _detect_output_format(stdout: str) -> str:
     stripped = stdout.strip()
     if not stripped:
         return "text"
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if len(lines) > 1 and all(line.lstrip().startswith("{") for line in lines):
+        return "jsonl"
     if stripped.startswith("{") or stripped.startswith("["):
         return "json"
-    lines = [line for line in stdout.splitlines() if line.strip()]
-    if lines and all(line.lstrip().startswith("{") for line in lines):
-        return "jsonl"
     return "text"
 
 

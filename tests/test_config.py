@@ -365,6 +365,38 @@ class TestValidateConfig:
         with pytest.raises(ConfigError, match="disk_threshold_pct"):
             validate_config(sample_config)
 
+    def test_command_override_of_builtin_validates_as_command_task(
+        self, sample_config: dict[str, Any]
+    ) -> None:
+        sample_config["tasks"]["backup"] = {"type": "command"}
+        with pytest.raises(ConfigError, match="command"):
+            validate_config(sample_config)
+
+        sample_config["tasks"]["backup"] = {
+            "type": "command",
+            "command": "/bin/true",
+            "output_format": "xml",
+        }
+        with pytest.raises(ConfigError, match="output_format"):
+            validate_config(sample_config)
+
+        sample_config["tasks"]["backup"] = {
+            "type": "command",
+            "command": "/bin/true",
+            "output_format": "json",
+        }
+        validate_config(sample_config)
+
+    def test_backup_rejects_archive_name_path_traversal(
+        self, sample_config: dict[str, Any]
+    ) -> None:
+        sample_config["tasks"]["backup"] = {
+            "tool": "gog",
+            "archive_name": "../escape.tar.zst",
+        }
+        with pytest.raises(ConfigError, match="archive_name"):
+            validate_config(sample_config)
+
 
 class TestGetTaskConfig:
     def test_returns_task_config(self, sample_config: dict[str, Any]) -> None:

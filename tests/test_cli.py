@@ -989,3 +989,30 @@ class TestDoctorCommand:
             assert checks["agent-task:last_3_runs_all_failed"]["ok"] is False
         finally:
             cfg_mod.DEFAULT_CONFIG_PATH = original
+
+    def test_doctor_honors_docket_config_env(
+        self, runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        profile = tmp_path / "alt-profile"
+        tasks_dir = profile / "tasks"
+        tasks_dir.mkdir(parents=True)
+        config_path = profile / "config.yaml"
+        config_path.write_text(
+            yaml.dump(
+                {
+                    "state_dir": str(profile / "state.db"),
+                    "tasks_dir": str(tasks_dir),
+                    "logs_dir": str(profile / "logs"),
+                    "tasks": {},
+                }
+            )
+        )
+        monkeypatch.setenv("DOCKET_CONFIG", str(config_path))
+
+        result = runner.invoke(cli, ["--json", "doctor"])
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output)
+        assert payload["ok"] is True
+        cfg_check = next(c for c in payload["checks"] if c["check"] == "config_file")
+        assert cfg_check["status"] == "ok"
+        assert cfg_check["path"] == str(config_path)

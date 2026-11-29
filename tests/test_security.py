@@ -86,3 +86,62 @@ def test_sanitize_preserves_json_schema_property_names() -> None:
     }
 
     assert sanitize(schema) == schema
+
+
+def test_collect_secret_values_includes_default_notification_env_vars(monkeypatch) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:telegram-secret-token")
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://discord.test/webhooks/secret-part")
+
+    secrets = collect_secret_values({})
+    assert "123456:telegram-secret-token" in secrets
+    assert "https://discord.test/webhooks/secret-part" in secrets
+
+    cleaned = sanitize_with_config(
+        {
+            "stderr": (
+                "failed calling https://api.telegram.org/bot123456%3Atelegram-secret-token/send "
+                "and https://discord.test/webhooks/secret-part"
+            )
+        },
+        {},
+    )
+    assert "telegram-secret-token" not in cleaned["stderr"]
+    assert "secret-part" not in cleaned["stderr"]
+
+
+def test_core_run_task_sanitizes_hooks_payload(monkeypatch, tmp_path) -> None:
+    import sys
+
+    import yaml
+
+    from docket import core
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "77777:hook-leak-secret")
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                "state_dir": str(tmp_path / "state.db"),
+                "tasks_dir": str(tmp_path / "tasks"),
+                "logs_dir": str(tmp_path / "logs"),
+                "locks_dir": str(tmp_path / "locks"),
+                "tasks": {
+                    "hook-secret-test": {
+                        "type": "command",
+                        "command": sys.executable,
+                        "args": ["-c", "print('ok')"],
+                        "on_complete": "echo 77777:hook-leak-secret",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DOCKET_CONFIG", str(cfg))
+
+    payload = core.run_task("hook-secret-test")
+    assert payload["ok"] is True
+    assert payload["hooks"]
+    serialized = str(payload["hooks"])
+    assert "hook-leak-secret" not in serialized
+    assert REDACTED in serialized

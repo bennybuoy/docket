@@ -7,7 +7,7 @@ name = "docket-cli"
 version = "0.3.0"
 description = "Deterministic task runner for AI agents — replaces shell scripts and token-burning LLM cron jobs"
 readme = "README.md"
-license-files = []
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "Docket Contributors" }]
 keywords = ["task-runner", "cli", "agent", "automation", "cron"]

@@ -22,7 +22,7 @@ class TestCronToSystemd:
         assert cron_to_systemd("*/5 * * * *") == "*:0/5"
 
     def test_every_6_hours(self) -> None:
-        assert cron_to_systemd("0 */6 * * *") == "*:*:0/6"
+        assert cron_to_systemd("0 */6 * * *") == "*-*-* 00/6:00:00"
 
     def test_daily_at_2am(self) -> None:
         assert cron_to_systemd("0 2 * * *") == "*-*-* 02:00:00"
@@ -49,7 +49,7 @@ class TestCronToSystemd:
         assert cron_to_systemd("*/15 * * * *") == "*:0/15"
 
     def test_every_2_hours(self) -> None:
-        assert cron_to_systemd("0 */2 * * *") == "*:*:0/2"
+        assert cron_to_systemd("0 */2 * * *") == "*-*-* 00/2:00:00"
 
     def test_hourly_on_the_hour(self) -> None:
         assert cron_to_systemd("0 * * * *") == "*-*-* *:00:00"
@@ -71,13 +71,20 @@ class TestCronToSystemd:
 class TestGenerateServiceUnit:
     """Tests for service unit file generation."""
 
-    def test_basic_service(self) -> None:
+    def test_basic_service(self, monkeypatch) -> None:
+        monkeypatch.setattr("docket.systemd.shutil.which", lambda _: "/usr/bin/docket")
         content = generate_service_unit("backup", {"schedule": "0 2 * * *"})
         assert "[Unit]" in content
         assert "Description=Docket task: backup" in content
         assert "Type=oneshot" in content
-        assert "ExecStart=docket run backup" in content
-        assert "WantedBy=multi-user.target" in content
+        assert "ExecStart=/usr/bin/docket run backup" in content
+        assert "WantedBy=default.target" in content
+        assert "multi-user.target" not in content
+
+    def test_fallback_absolute_docket_bin(self, monkeypatch) -> None:
+        monkeypatch.setattr("docket.systemd.shutil.which", lambda _: None)
+        content = generate_service_unit("backup", {"schedule": "0 2 * * *"})
+        assert "ExecStart=/usr/local/bin/docket run backup" in content
 
     def test_custom_description(self) -> None:
         content = generate_service_unit(
@@ -132,10 +139,12 @@ class TestInstallUnits:
         assert service_path.exists()
         assert timer_path.exists()
 
-    def test_service_content_on_disk(self, tmp_path: Path) -> None:
+    def test_service_content_on_disk(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setattr("docket.systemd.shutil.which", lambda _: "/usr/bin/docket")
         install_units("backup", {"schedule": "0 2 * * *"}, output_dir=tmp_path)
         content = (tmp_path / "docket-backup.service").read_text()
-        assert "ExecStart=docket run backup" in content
+        assert "ExecStart=/usr/bin/docket run backup" in content
+        assert "WantedBy=default.target" in content
 
     def test_timer_content_on_disk(self, tmp_path: Path) -> None:
         install_units("backup", {"schedule": "0 2 * * *"}, output_dir=tmp_path)
